@@ -18,6 +18,7 @@
 */
 
 #include <light/trace_embree.hh>
+#include <light/trace_metal.hh>
 
 #include <light/light.hh>
 #include <light/trace.hh> // for SampleTexture
@@ -66,6 +67,7 @@ void ResetEmbree()
     }
 
     bsp_static = nullptr;
+    ResetMetal();
 }
 
 const std::set<const mface_t *> &ShadowCastingSolidFacesSet()
@@ -743,6 +745,10 @@ void Embree_TraceInit(const mbsp_t *bsp)
     logging::print("\t{} solid faces\n", solidfaces.size());
     logging::print("\t{} filtered faces\n", filterfaces.size());
     logging::print("\t{} shadow-casting skip faces\n", skipwindings.size());
+
+    if (light_options.gpu.value()) {
+        Metal_TraceInit(bsp, skyfaces, solidfaces, filterfaces, skipwindings);
+    }
 }
 
 static void AddGlassToRay(ray_source_info *ctx, unsigned rayIndex, float opacity, const qvec3f &glasscolor)

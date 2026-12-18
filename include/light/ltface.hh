@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <memory>
+#include <span>
 
 struct mface_t;
 struct mbsp_t;
@@ -59,6 +60,13 @@ void DirectLightFace(const mbsp_t *bsp, lightsurf_t &lightsurf, const settings::
 void IndirectLightFace(
     const mbsp_t *bsp, lightsurf_t &lightsurf, const settings::worldspawn_keys &cfg, size_t bounce_depth);
 void PostProcessLightFace(const mbsp_t *bsp, lightsurf_t &lightsurf, const settings::worldspawn_keys &cfg);
+
+void DirectLightWorld_GPU(
+    const mbsp_t *bsp, std::span<lightsurf_t> light_surfaces, const settings::worldspawn_keys &cfg);
+void IndirectLightWorld_GPU(const mbsp_t *bsp, std::span<lightsurf_t> light_surfaces,
+    const settings::worldspawn_keys &cfg, size_t bounce_depth);
+void PostProcessLightWorld_GPU(
+    const mbsp_t *bsp, std::span<lightsurf_t> light_surfaces, const settings::worldspawn_keys &cfg);
 
 qvec3b round_to_int(const qvec3f &color);
 

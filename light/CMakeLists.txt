@@ -1,5 +1,6 @@
 option(SKIP_TBB_INSTALL "Skip TBB Library Installation" OFF)
 option(SKIP_EMBREE_INSTALL "Skip Embree Library Installation" OFF)
+option(ENABLE_METAL "Enable Metal GPU raytracing backend on macOS" ON)
 
 set(LIGHT_INCLUDES
 	../include/light/entities.hh
@@ -10,6 +11,7 @@ set(LIGHT_INCLUDES
 	../include/light/surflight.hh
 	../include/light/ltface.hh
 	../include/light/trace.hh
+	../include/light/trace_metal.hh
 	../include/light/write.hh
 	../include/light/spatialindex.hh
 )
@@ -45,9 +47,23 @@ if (embree_FOUND)
 	endif ()
 endif(embree_FOUND)
 
+if (APPLE AND ENABLE_METAL)
+	set(LIGHT_SOURCES
+		trace_metal.mm
+		${LIGHT_SOURCES})
+	set_source_files_properties(trace_metal.mm PROPERTIES
+		SKIP_PRECOMPILE_HEADERS ON
+		COMPILE_FLAGS "-fobjc-arc -Wno-unguarded-availability-new")
+endif()
+
 add_library(liblight STATIC ${LIGHT_SOURCES})
 
 target_link_libraries(liblight PRIVATE common ${CMAKE_THREAD_LIBS_INIT} fmt::fmt jsoncpp_static)
+
+if (APPLE AND ENABLE_METAL)
+	target_link_libraries(liblight PRIVATE "-framework Metal" "-framework Foundation")
+	target_compile_definitions(liblight PUBLIC HAVE_METAL)
+endif()
 
 add_executable(light main.cc)
 target_link_libraries(light PRIVATE common liblight)

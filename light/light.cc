@@ -31,6 +31,7 @@
 #include <light/ltface.hh>
 #include <light/write.hh> // for facesup_t
 #include <light/trace_embree.hh>
+#include <light/trace_metal.hh>
 
 #include <common/log.hh>
 #include <common/bsputils.hh>
@@ -509,6 +510,8 @@ light_settings::light_settings()
       lightgrid_format{this, "lightgrid_format", lightgrid_format_t::OCTREE,
           {{"octree", lightgrid_format_t::OCTREE}, {"lightgrids", lightgrid_format_t::LIGHTGRIDS}}, &experimental_group,
           "lightgrid BSPX lump to use"},
+      gpu{this, "gpu", false, &experimental_group,
+          "use Metal GPU wavefront raytracing backend (macOS / Apple Silicon) when available"},
 
       dirtdebug{this, {"dirtdebug", "debugdirt"},
           [&](const std::string &, parser_base_t &, source) {
@@ -985,15 +988,24 @@ static void LightWorld(bspdata_t *bspdata, const fs::path &source, bool forcedsc
             light_options.surflightskyscale.value(), 16.0f);
     }
 
+    const bool use_gpu = light_options.gpu.value() && Metal_IsAvailable();
+
     logging::header("Direct Lighting"); // mxd
-    logging::parallel_for(static_cast<size_t>(0), bsp.dfaces.size(), [&bsp](size_t i) {
-        if (Face_IsLightmapped(&bsp, &bsp.dfaces[i])) {
+    if (use_gpu) {
+        const auto t0 = std::chrono::steady_clock::now();
+        DirectLightWorld_GPU(&bsp, {light_surfaces.get(), bsp.dfaces.size()}, light_options);
+        const auto dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        logging::print("Direct Lighting (Metal GPU) elapsed: {:.6f}s\n", dt);
+    } else {
+        logging::parallel_for(static_cast<size_t>(0), bsp.dfaces.size(), [&bsp](size_t i) {
+            if (Face_IsLightmapped(&bsp, &bsp.dfaces[i])) {
 #if defined(HAVE_EMBREE) && defined(__SSE2__)
-            _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+                _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
 #endif
-            DirectLightFace(&bsp, light_surfaces[i], light_options);
-        }
-    });
+                DirectLightFace(&bsp, light_surfaces[i], light_options);
+            }
+        });
+    }
 
     if (bouncerequired && !light_options.nolighting.value()) {
 
@@ -1009,29 +1021,43 @@ static void LightWorld(bspdata_t *bspdata, const fs::path &source, bool forcedsc
 
             logging::header(fmt::format("Indirect Lighting (pass {0})", i).c_str()); // mxd
 
-            logging::parallel_for(static_cast<size_t>(0), bsp.dfaces.size(), [i, &bsp](size_t f) {
-                if (Face_IsLightmapped(&bsp, &bsp.dfaces[f])) {
+            if (use_gpu) {
+                const auto t0 = std::chrono::steady_clock::now();
+                IndirectLightWorld_GPU(&bsp, {light_surfaces.get(), bsp.dfaces.size()}, light_options, i);
+                const auto dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                logging::print("Indirect Lighting pass {} (Metal GPU) elapsed: {:.6f}s\n", i, dt);
+            } else {
+                logging::parallel_for(static_cast<size_t>(0), bsp.dfaces.size(), [i, &bsp](size_t f) {
+                    if (Face_IsLightmapped(&bsp, &bsp.dfaces[f])) {
 #if defined(HAVE_EMBREE) && defined(__SSE2__)
-                    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+                        _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
 #endif
 
-                    IndirectLightFace(&bsp, light_surfaces[f], light_options, i);
-                }
-            });
+                        IndirectLightFace(&bsp, light_surfaces[f], light_options, i);
+                    }
+                });
+            }
         }
     }
 
     if (!light_options.nolighting.value()) {
         logging::header("Post-Processing"); // mxd
-        logging::parallel_for(static_cast<size_t>(0), bsp.dfaces.size(), [&bsp](size_t i) {
-            if (Face_IsLightmapped(&bsp, &bsp.dfaces[i])) {
+        if (use_gpu) {
+            const auto t0 = std::chrono::steady_clock::now();
+            PostProcessLightWorld_GPU(&bsp, {light_surfaces.get(), bsp.dfaces.size()}, light_options);
+            const auto dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            logging::print("Post-Processing (Metal GPU) elapsed: {:.6f}s\n", dt);
+        } else {
+            logging::parallel_for(static_cast<size_t>(0), bsp.dfaces.size(), [&bsp](size_t i) {
+                if (Face_IsLightmapped(&bsp, &bsp.dfaces[i])) {
 #if defined(HAVE_EMBREE) && defined(__SSE2__)
-                _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+                    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
 #endif
 
-                PostProcessLightFace(&bsp, light_surfaces[i], light_options);
-            }
-        });
+                    PostProcessLightFace(&bsp, light_surfaces[i], light_options);
+                }
+            });
+        }
     }
 
     SaveLightmapSurfaces(bspdata, source);
