@@ -74,7 +74,9 @@ public:
 
     bool generated = false; // if true, don't write to the bsp
 
-    const mleaf_t *leaf;
+    const mleaf_t *leaf = nullptr;
+    int32_t vis_bit = VIS_BIT_NEVER_CULL;
+    bool default_channels = true;
 
     aabb3f bounds;
 
@@ -141,8 +143,13 @@ public:
 void ResetLightEntities();
 std::string TargetnameForLightStyle(int style);
 std::vector<std::unique_ptr<light_t>> &GetLights();
+const std::vector<const light_t *> &GetPositiveLights();
+const std::vector<const light_t *> &GetNegativeLights();
+const std::vector<const light_t *> &GetLocalMinLights();
 const std::vector<entdict_t> &GetEntdicts();
 std::vector<sun_t> &GetSuns();
+const std::vector<const sun_t *> &GetPositiveSuns();
+const std::vector<const sun_t *> &GetNegativeSuns();
 std::vector<entdict_t> &GetRadLights();
 /**
  * Returns the light entity that has "_switchableshadow_target" set to the given value, or nullptr.

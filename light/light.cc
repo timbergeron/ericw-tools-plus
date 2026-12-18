@@ -96,9 +96,130 @@ bool IsOutputtingSupplementaryData()
 
 static std::unordered_map<int, std::vector<uint8_t>> all_uncompressed_vis;
 
+// Precomputed per-leaf caches (indexed by leafnum)
+static std::vector<int32_t> leaf_vis_bits;
+static std::vector<uint8_t> leaf_is_liquid;
+
+// Precomputed CSR map: face_index -> leaves referencing it via dleaffaces
+static std::vector<uint32_t> face_to_leaves_offsets;
+static std::vector<const mleaf_t *> face_to_leaves_data;
+
+// O(1) face -> modelinfo lookup
+static std::vector<const modelinfo_t *> face_to_modelinfo;
+
 const std::unordered_map<int, std::vector<uint8_t>> &UncompressedVis()
 {
     return all_uncompressed_vis;
+}
+
+void BuildLeafCaches(const mbsp_t *bsp)
+{
+    const size_t num_leafs = bsp->dleafs.size();
+    leaf_vis_bits.resize(num_leafs);
+    leaf_is_liquid.resize(num_leafs);
+
+    const bool has_clusters = bsp->loadversion->game->has_cluster_support;
+    const auto *game = bsp->loadversion->game;
+
+    for (size_t i = 0; i < num_leafs; ++i) {
+        const mleaf_t &leaf = bsp->dleafs[i];
+        const auto contents = game->create_contents_from_native(leaf.contents);
+        leaf_is_liquid[i] = contents.is_liquid() ? 1 : 0;
+
+        if (contents.is_solid() || contents.is_sky() || contents.is_liquid()) {
+            leaf_vis_bits[i] = VIS_BIT_NEVER_CULL;
+        } else if (has_clusters) {
+            if (leaf.cluster < 0 || leaf.cluster >= static_cast<int>(bsp->dvis.bit_offsets.size()) ||
+                bsp->dvis.get_bit_offset(VIS_PVS, leaf.cluster) >= bsp->dvis.bits.size()) {
+                leaf_vis_bits[i] = VIS_BIT_ALWAYS_CULL;
+            } else {
+                leaf_vis_bits[i] = leaf.cluster;
+            }
+        } else {
+            const int visleaf = LeafnumToVisleaf(static_cast<int>(i));
+            if (i == 0 || visleaf < 0 || visleaf >= bsp->dmodels[0].visleafs) {
+                leaf_vis_bits[i] = VIS_BIT_ALWAYS_CULL;
+            } else {
+                leaf_vis_bits[i] = visleaf;
+            }
+        }
+    }
+
+    // Build CSR face -> leaves index in O(total_leaffaces) instead of O(num_faces * total_leaffaces)
+    const size_t num_faces = bsp->dfaces.size();
+    face_to_leaves_offsets.assign(num_faces + 1, 0);
+
+    for (const auto &leaf : bsp->dleafs) {
+        for (size_t surf = 0; surf < leaf.nummarksurfaces; ++surf) {
+            const uint32_t fidx = bsp->dleaffaces[leaf.firstmarksurface + surf];
+            if (fidx < num_faces) {
+                face_to_leaves_offsets[fidx + 1]++;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < num_faces; ++i) {
+        face_to_leaves_offsets[i + 1] += face_to_leaves_offsets[i];
+    }
+
+    face_to_leaves_data.resize(face_to_leaves_offsets[num_faces]);
+    std::vector<uint32_t> write_pos(face_to_leaves_offsets.begin(), face_to_leaves_offsets.begin() + num_faces);
+
+    for (const auto &leaf : bsp->dleafs) {
+        for (size_t surf = 0; surf < leaf.nummarksurfaces; ++surf) {
+            const uint32_t fidx = bsp->dleaffaces[leaf.firstmarksurface + surf];
+            if (fidx < num_faces) {
+                face_to_leaves_data[write_pos[fidx]++] = &leaf;
+            }
+        }
+    }
+}
+
+int32_t LeafVisBit(const mbsp_t *bsp, const mleaf_t *leaf)
+{
+    if (leaf == nullptr) {
+        return VIS_BIT_NEVER_CULL;
+    }
+    const size_t leafnum = static_cast<size_t>(leaf - bsp->dleafs.data());
+    if (leafnum < leaf_vis_bits.size()) {
+        return leaf_vis_bits[leafnum];
+    }
+    // Fallback if BuildLeafCaches was not called (e.g. unit test)
+    const auto contents = bsp->loadversion->game->create_contents_from_native(leaf->contents);
+    if (contents.is_solid() || contents.is_sky() || contents.is_liquid()) {
+        return VIS_BIT_NEVER_CULL;
+    }
+    if (bsp->loadversion->game->has_cluster_support) {
+        if (leaf->cluster < 0 || leaf->cluster >= static_cast<int>(bsp->dvis.bit_offsets.size()) ||
+            bsp->dvis.get_bit_offset(VIS_PVS, leaf->cluster) >= bsp->dvis.bits.size()) {
+            return VIS_BIT_ALWAYS_CULL;
+        }
+        return leaf->cluster;
+    }
+    const int visleaf = LeafnumToVisleaf(static_cast<int>(leafnum));
+    if (leafnum == 0 || visleaf < 0 || visleaf >= bsp->dmodels[0].visleafs) {
+        return VIS_BIT_ALWAYS_CULL;
+    }
+    return visleaf;
+}
+
+bool LeafIsLiquid(const mbsp_t *bsp, const mleaf_t *leaf)
+{
+    const size_t leafnum = static_cast<size_t>(leaf - bsp->dleafs.data());
+    if (leafnum < leaf_is_liquid.size()) {
+        return leaf_is_liquid[leafnum] != 0;
+    }
+    return bsp->loadversion->game->create_contents_from_native(leaf->contents).is_liquid();
+}
+
+std::span<const mleaf_t *const> FaceToLeaves(size_t facenum)
+{
+    if (facenum + 1 >= face_to_leaves_offsets.size()) {
+        return {};
+    }
+    const uint32_t start = face_to_leaves_offsets[facenum];
+    const uint32_t end = face_to_leaves_offsets[facenum + 1];
+    return {face_to_leaves_data.data() + start, end - start};
 }
 
 std::vector<modelinfo_t *> modelinfo;
@@ -590,6 +711,10 @@ const modelinfo_t *ModelInfoForModel(const mbsp_t *bsp, int modelnum)
 
 const modelinfo_t *ModelInfoForFace(const mbsp_t *bsp, int facenum)
 {
+    if (static_cast<size_t>(facenum) < face_to_modelinfo.size()) {
+        return face_to_modelinfo[facenum];
+    }
+
     int i;
     const dmodelh2_t *model;
 
@@ -773,6 +898,19 @@ static void FindModelInfo(const mbsp_t *bsp)
     }
 
     Q_assert(modelinfo.size() == bsp->dmodels.size());
+
+    // Build O(1) face -> modelinfo lookup table
+    face_to_modelinfo.assign(bsp->dfaces.size(), nullptr);
+    for (size_t i = 0; i < bsp->dmodels.size(); i++) {
+        const dmodelh2_t &m = bsp->dmodels[i];
+        const modelinfo_t *mi = modelinfo[i];
+        const int endface = std::min(static_cast<int>(bsp->dfaces.size()), m.firstface + m.numfaces);
+        for (int f = std::max(0, m.firstface); f < endface; f++) {
+            if (face_to_modelinfo[f] == nullptr) {
+                face_to_modelinfo[f] = mi;
+            }
+        }
+    }
 }
 
 /*
@@ -841,6 +979,12 @@ static void LightWorld(bspdata_t *bspdata, const fs::path &source, bool forcedsc
     MakeRadiositySurfaceLights(light_options, &bsp);
     UpdateEmissiveLightSurfacesList();
 
+    BuildEntityLightAccel(light_options);
+    if (!EmissiveLightSurfaces().empty()) {
+        BuildVplAccel(light_options, std::nullopt, light_options.surflightscale.value(),
+            light_options.surflightskyscale.value(), 16.0f);
+    }
+
     logging::header("Direct Lighting"); // mxd
     logging::parallel_for(static_cast<size_t>(0), bsp.dfaces.size(), [&bsp](size_t i) {
         if (Face_IsLightmapped(&bsp, &bsp.dfaces[i])) {
@@ -860,6 +1004,8 @@ static void LightWorld(bspdata_t *bspdata, const fs::path &source, bool forcedsc
                 break;
             }
             UpdateEmissiveLightSurfacesList();
+            BuildVplAccel(light_options, i, light_options.bouncescale.value() * 0.5f,
+                light_options.bouncescale.value(), 128.0f);
 
             logging::header(fmt::format("Indirect Lighting (pass {0})", i).c_str()); // mxd
 
@@ -1216,6 +1362,11 @@ static void ResetLight()
     facesup_decoupled_global.clear();
 
     all_uncompressed_vis.clear();
+    leaf_vis_bits.clear();
+    leaf_is_liquid.clear();
+    face_to_leaves_offsets.clear();
+    face_to_leaves_data.clear();
+    face_to_modelinfo.clear();
     modelinfo.clear();
     tracelist.clear();
     selfshadowlist.clear();
@@ -1333,6 +1484,7 @@ int light_main(int argc, const char **argv)
     light_options.print_summary();
 
     all_uncompressed_vis = DecompressAllVis(&bsp, true);
+    BuildLeafCaches(&bsp);
     FindModelInfo(&bsp);
 
     FindDebugFace(&bsp);

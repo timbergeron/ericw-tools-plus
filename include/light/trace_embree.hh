@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <common/aabb.hh>
 #include <common/aligned_allocator.hh>
 #include <common/qvec.hh>
 #include <common/log.hh> // for FError
@@ -43,6 +44,8 @@ struct texture;
 void ResetEmbree();
 void Embree_TraceInit(const mbsp_t *bsp);
 const std::set<const mface_t *> &ShadowCastingSolidFacesSet();
+const aabb3f &Embree_SkyBounds();
+bool Embree_HasSkyFaces();
 
 struct ray_io
 {
@@ -135,6 +138,8 @@ protected:
 };
 
 extern RTCScene scene;
+extern int embree_native_packet_width;
+extern bool embree_has_filter_geom;
 
 struct ray_source_info : public RTCRayQueryContext
 {
@@ -143,8 +148,8 @@ struct ray_source_info : public RTCRayQueryContext
     int shadowmask;
 
     ray_source_info(raystream_embree_common_t *raystream_, const modelinfo_t *self_, int shadowmask_);
-    RTCIntersectArguments setup_intersection_arguments();
-    RTCOccludedArguments setup_occluded_arguments();
+    RTCIntersectArguments setup_intersection_arguments(bool coherent = false);
+    RTCOccludedArguments setup_occluded_arguments(bool coherent = false);
 };
 
 struct triinfo
@@ -214,17 +219,7 @@ public:
             .normalcontrib = normalcontrib ? *normalcontrib : qvec3f{}});
     }
 
-    inline void tracePushedRaysIntersection(const modelinfo_t *self, int shadowmask)
-    {
-        if (!_rays.size())
-            return;
-
-        ray_source_info ctx2(this, self, shadowmask);
-
-        RTCIntersectArguments embree4_args = ctx2.setup_intersection_arguments();
-        for (auto &ray : _rays)
-            rtcIntersect1(scene, &ray.ray, &embree4_args);
-    }
+    void tracePushedRaysIntersection(const modelinfo_t *self, int shadowmask);
 
     inline const qvec3f &getPushedRayDir(size_t j) const { return *((qvec3f *)&_rays[j].ray.ray.dir_x); }
 
@@ -275,16 +270,7 @@ public:
             .normalcontrib = normalcontrib ? *normalcontrib : qvec3f{}});
     }
 
-    inline void tracePushedRaysOcclusion(const modelinfo_t *self, int shadowmask)
-    {
-        if (!_rays.size())
-            return;
-
-        ray_source_info ctx2(this, self, shadowmask);
-        RTCOccludedArguments embree4_args = ctx2.setup_occluded_arguments();
-        for (auto &ray : _rays)
-            rtcOccluded1(scene, &ray.ray.ray, &embree4_args);
-    }
+    void tracePushedRaysOcclusion(const modelinfo_t *self, int shadowmask);
 
     inline bool getPushedRayOccluded(size_t j) const { return (_rays[j].ray.ray.tfar < 0.0f); }
 

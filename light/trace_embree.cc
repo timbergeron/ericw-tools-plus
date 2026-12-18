@@ -34,9 +34,13 @@ sceneinfo filtergeom; // conditional occluders.. needs to run ray intersection f
 
 // set of faces in `solidgeom`,
 std::set<const mface_t *> shadow_casting_solid_faces;
+static aabb3f embree_sky_bounds;
+static bool embree_has_sky_faces = false;
 
 static RTCDevice device;
 RTCScene scene;
+int embree_native_packet_width = 1;
+bool embree_has_filter_geom = false;
 
 static const mbsp_t *bsp_static;
 
@@ -46,6 +50,10 @@ void ResetEmbree()
     solidgeom = {};
     filtergeom = {};
     shadow_casting_solid_faces = {};
+    embree_sky_bounds = {};
+    embree_has_sky_faces = false;
+    embree_native_packet_width = 1;
+    embree_has_filter_geom = false;
 
     if (scene) {
         rtcReleaseScene(scene);
@@ -63,6 +71,16 @@ void ResetEmbree()
 const std::set<const mface_t *> &ShadowCastingSolidFacesSet()
 {
     return shadow_casting_solid_faces;
+}
+
+const aabb3f &Embree_SkyBounds()
+{
+    return embree_sky_bounds;
+}
+
+bool Embree_HasSkyFaces()
+{
+    return embree_has_sky_faces;
 }
 
 /**
@@ -106,7 +124,7 @@ sceneinfo CreateGeometry(
     // we're not using masks, but they need to be set to something or else all rays miss
     // if embree is compiled with them
     rtcSetGeometryMask(geom_0, 1);
-    rtcSetGeometryBuildQuality(geom_0, RTC_BUILD_QUALITY_MEDIUM);
+    rtcSetGeometryBuildQuality(geom_0, RTC_BUILD_QUALITY_HIGH);
     rtcSetGeometryTimeStepCount(geom_0, 1);
     geomID = rtcAttachGeometry(scene, geom_0);
     rtcReleaseGeometry(geom_0);
@@ -229,7 +247,7 @@ static void CreateGeometryFromWindings(
     }
 
     RTCGeometry geom_1 = rtcNewGeometry(g_device, RTC_GEOMETRY_TYPE_TRIANGLE);
-    rtcSetGeometryBuildQuality(geom_1, RTC_BUILD_QUALITY_MEDIUM);
+    rtcSetGeometryBuildQuality(geom_1, RTC_BUILD_QUALITY_HIGH);
     rtcSetGeometryMask(geom_1, 1);
     rtcSetGeometryTimeStepCount(geom_1, 1);
     rtcAttachGeometry(scene, geom_1);
@@ -665,9 +683,24 @@ void Embree_TraceInit(const mbsp_t *bsp)
     const size_t ver_maj = rtcGetDeviceProperty(device, RTC_DEVICE_PROPERTY_VERSION_MAJOR);
     const size_t ver_min = rtcGetDeviceProperty(device, RTC_DEVICE_PROPERTY_VERSION_MINOR);
     const size_t ver_pat = rtcGetDeviceProperty(device, RTC_DEVICE_PROPERTY_VERSION_PATCH);
-    logging::funcprint("Embree version: {}.{}.{}\n", ver_maj, ver_min, ver_pat);
+
+    if (rtcGetDeviceProperty(device, RTC_DEVICE_PROPERTY_NATIVE_RAY16_SUPPORTED)) {
+        embree_native_packet_width = 16;
+    } else if (rtcGetDeviceProperty(device, RTC_DEVICE_PROPERTY_NATIVE_RAY8_SUPPORTED)) {
+        embree_native_packet_width = 8;
+    } else if (rtcGetDeviceProperty(device, RTC_DEVICE_PROPERTY_NATIVE_RAY4_SUPPORTED)) {
+        embree_native_packet_width = 4;
+    } else {
+        embree_native_packet_width = 1;
+    }
+
+    logging::funcprint("Embree version: {}.{}.{} (native packet width: {})\n", ver_maj, ver_min, ver_pat,
+        embree_native_packet_width);
 
     scene = rtcNewScene(device);
+    // necessary for RTCOccludedArguments::filter and RTCIntersectArguments::filter
+    // to work, which we use (see: ray_source_info::setup_intersection_arguments() and
+    // ray_source_info::setup_occluded_arguments())
     // necessary for RTCOccludedArguments::filter and RTCIntersectArguments::filter
     // to work, which we use (see: ray_source_info::setup_intersection_arguments() and
     // ray_source_info::setup_occluded_arguments())
@@ -679,14 +712,30 @@ void Embree_TraceInit(const mbsp_t *bsp)
     filtergeom = CreateGeometry(bsp, device, scene, filterfaces);
     CreateGeometryFromWindings(device, scene, skipwindings);
 
-    rtcSetGeometryIntersectFilterFunction(rtcGetGeometry(scene, filtergeom.geomID), Embree_FilterFuncN);
-    rtcSetGeometryOccludedFilterFunction(rtcGetGeometry(scene, filtergeom.geomID), Embree_FilterFuncN);
+    embree_has_filter_geom = !filtergeom.triInfo.empty();
+    if (embree_has_filter_geom) {
+        rtcSetGeometryIntersectFilterFunction(rtcGetGeometry(scene, filtergeom.geomID), Embree_FilterFuncN);
+        rtcSetGeometryOccludedFilterFunction(rtcGetGeometry(scene, filtergeom.geomID), Embree_FilterFuncN);
+    }
 
     rtcCommitScene(scene);
 
-    // keep a backup of solidfaces
+    // keep a backup of solidfaces and compute exact world-space AABB of all sky faces
     for (const mface_t *face : solidfaces) {
         shadow_casting_solid_faces.insert(face);
+    }
+    embree_sky_bounds = {};
+    embree_has_sky_faces = !skyfaces.empty();
+    if (embree_has_sky_faces) {
+        for (const mface_t *face : skyfaces) {
+            const modelinfo_t *mi = ModelInfoForFace(bsp, Face_GetNum(bsp, face));
+            if (!mi)
+                continue;
+            for (int j = 0; j < face->numedges; ++j) {
+                embree_sky_bounds += (Vertex_GetPos(bsp, Face_VertexAtIndex(bsp, face, j)) + mi->offset);
+            }
+        }
+        embree_sky_bounds = embree_sky_bounds.grow(qvec3f{1.0f, 1.0f, 1.0f});
     }
 
     logging::funcprint("\n");
@@ -736,15 +785,25 @@ ray_source_info::ray_source_info(raystream_embree_common_t *raystream_, const mo
     rtcInitRayQueryContext(this);
 }
 
-RTCIntersectArguments ray_source_info::setup_intersection_arguments()
+RTCIntersectArguments ray_source_info::setup_intersection_arguments(bool coherent)
 {
     RTCIntersectArguments result;
 
     rtcInitIntersectArguments(&result);
+    unsigned int features = RTC_FEATURE_FLAG_TRIANGLE;
+    if (embree_has_filter_geom) {
+        features |= RTC_FEATURE_FLAG_FILTER_FUNCTION_IN_GEOMETRY;
+    }
     if (shadowmask != CHANNEL_MASK_DEFAULT) {
         // non-default shadow mask means we have to use the slow path
+        features |= RTC_FEATURE_FLAG_FILTER_FUNCTION_IN_ARGUMENTS;
         result.filter = PerRay_FilterFuncN;
         result.flags = static_cast<RTCRayQueryFlags>(result.flags | RTC_RAY_QUERY_FLAG_INVOKE_ARGUMENT_FILTER);
+    }
+    result.feature_mask = static_cast<RTCFeatureFlags>(features);
+    if (coherent) {
+        result.flags = static_cast<RTCRayQueryFlags>(
+            (result.flags & ~RTC_RAY_QUERY_FLAG_INCOHERENT) | RTC_RAY_QUERY_FLAG_COHERENT);
     }
 
     result.context = this;
@@ -752,18 +811,191 @@ RTCIntersectArguments ray_source_info::setup_intersection_arguments()
     return result;
 }
 
-RTCOccludedArguments ray_source_info::setup_occluded_arguments()
+RTCOccludedArguments ray_source_info::setup_occluded_arguments(bool coherent)
 {
     RTCOccludedArguments result;
 
     rtcInitOccludedArguments(&result);
+    unsigned int features = RTC_FEATURE_FLAG_TRIANGLE;
+    if (embree_has_filter_geom) {
+        features |= RTC_FEATURE_FLAG_FILTER_FUNCTION_IN_GEOMETRY;
+    }
     if (shadowmask != CHANNEL_MASK_DEFAULT) {
         // non-default shadow mask means we have to use the slow path
+        features |= RTC_FEATURE_FLAG_FILTER_FUNCTION_IN_ARGUMENTS;
         result.filter = PerRay_FilterFuncN;
         result.flags = static_cast<RTCRayQueryFlags>(result.flags | RTC_RAY_QUERY_FLAG_INVOKE_ARGUMENT_FILTER);
+    }
+    result.feature_mask = static_cast<RTCFeatureFlags>(features);
+    if (coherent) {
+        result.flags = static_cast<RTCRayQueryFlags>(
+            (result.flags & ~RTC_RAY_QUERY_FLAG_INCOHERENT) | RTC_RAY_QUERY_FLAG_COHERENT);
     }
 
     result.context = this;
 
     return result;
+}
+
+template<size_t N, typename RayHitPacket, typename TraceFn>
+static inline void TraceIntersectionPacket(
+    aligned_vector<ray_io> &rays, size_t base, size_t count, RTCIntersectArguments *args, TraceFn trace_fn)
+{
+    alignas(64) int valid[N];
+    RayHitPacket packet;
+
+    for (size_t k = 0; k < N; ++k) {
+        const size_t idx = (k < count) ? (base + k) : base;
+        valid[k] = (k < count) ? -1 : 0;
+        const RTCRay &src = rays[idx].ray.ray;
+        packet.ray.org_x[k] = src.org_x;
+        packet.ray.org_y[k] = src.org_y;
+        packet.ray.org_z[k] = src.org_z;
+        packet.ray.tnear[k] = src.tnear;
+        packet.ray.dir_x[k] = src.dir_x;
+        packet.ray.dir_y[k] = src.dir_y;
+        packet.ray.dir_z[k] = src.dir_z;
+        packet.ray.time[k] = src.time;
+        packet.ray.tfar[k] = src.tfar;
+        packet.ray.mask[k] = src.mask;
+        packet.ray.id[k] = src.id;
+        packet.ray.flags[k] = src.flags;
+
+        packet.hit.geomID[k] = RTC_INVALID_GEOMETRY_ID;
+        packet.hit.primID[k] = RTC_INVALID_GEOMETRY_ID;
+        packet.hit.instID[0][k] = RTC_INVALID_GEOMETRY_ID;
+    }
+
+    trace_fn(valid, scene, &packet, args);
+
+    for (size_t k = 0; k < count; ++k) {
+        RTCRayHit &dst = rays[base + k].ray;
+        if (packet.hit.geomID[k] == RTC_INVALID_GEOMETRY_ID && rays[base + k].maxdist >= 100000.0f) {
+            // Rare fallback: long sky ray missed all geometry (possible crack between triangles in packet
+            // Möller-Trumbore intersector). Re-trace with watertight single-ray Plücker intersector.
+            rtcIntersect1(scene, &dst, args);
+        } else {
+            dst.ray.tfar = packet.ray.tfar[k];
+            dst.hit.geomID = packet.hit.geomID[k];
+            dst.hit.primID = packet.hit.primID[k];
+        }
+    }
+}
+
+template<size_t N, typename RayPacket, typename TraceFn>
+static inline void TraceOcclusionPacket(
+    aligned_vector<ray_io> &rays, size_t base, size_t count, RTCOccludedArguments *args, TraceFn trace_fn)
+{
+    alignas(64) int valid[N];
+    RayPacket packet;
+
+    for (size_t k = 0; k < N; ++k) {
+        const size_t idx = (k < count) ? (base + k) : base;
+        valid[k] = (k < count) ? -1 : 0;
+        const RTCRay &src = rays[idx].ray.ray;
+        packet.org_x[k] = src.org_x;
+        packet.org_y[k] = src.org_y;
+        packet.org_z[k] = src.org_z;
+        packet.tnear[k] = src.tnear;
+        packet.dir_x[k] = src.dir_x;
+        packet.dir_y[k] = src.dir_y;
+        packet.dir_z[k] = src.dir_z;
+        packet.time[k] = src.time;
+        packet.tfar[k] = src.tfar;
+        packet.mask[k] = src.mask;
+        packet.id[k] = src.id;
+        packet.flags[k] = src.flags;
+    }
+
+    trace_fn(valid, scene, &packet, args);
+
+    for (size_t k = 0; k < count; ++k) {
+        rays[base + k].ray.ray.tfar = packet.tfar[k];
+    }
+}
+
+void raystream_intersection_t::tracePushedRaysIntersection(const modelinfo_t *self, int shadowmask)
+{
+    const size_t n = _rays.size();
+    if (!n)
+        return;
+
+    ray_source_info ctx2(this, self, shadowmask);
+
+    if (n == 1 || embree_native_packet_width < 4) {
+        RTCIntersectArguments args = ctx2.setup_intersection_arguments(false);
+        for (auto &ray : _rays)
+            rtcIntersect1(scene, &ray.ray, &args);
+        return;
+    }
+
+    RTCIntersectArguments args = ctx2.setup_intersection_arguments(true);
+    size_t base = 0;
+
+    if (embree_native_packet_width >= 16) {
+        while (base + 16 <= n) {
+            TraceIntersectionPacket<16, RTCRayHit16>(_rays, base, 16, &args, rtcIntersect16);
+            base += 16;
+        }
+    }
+    if (embree_native_packet_width >= 8) {
+        while (base + 8 <= n) {
+            TraceIntersectionPacket<8, RTCRayHit8>(_rays, base, 8, &args, rtcIntersect8);
+            base += 8;
+        }
+    }
+    while (base + 4 <= n) {
+        TraceIntersectionPacket<4, RTCRayHit4>(_rays, base, 4, &args, rtcIntersect4);
+        base += 4;
+    }
+    const size_t rem = n - base;
+    if (rem >= 2) {
+        TraceIntersectionPacket<4, RTCRayHit4>(_rays, base, rem, &args, rtcIntersect4);
+    } else if (rem == 1) {
+        RTCIntersectArguments args1 = ctx2.setup_intersection_arguments(false);
+        rtcIntersect1(scene, &_rays[base].ray, &args1);
+    }
+}
+
+void raystream_occlusion_t::tracePushedRaysOcclusion(const modelinfo_t *self, int shadowmask)
+{
+    const size_t n = _rays.size();
+    if (!n)
+        return;
+
+    ray_source_info ctx2(this, self, shadowmask);
+
+    if (n == 1 || embree_native_packet_width < 4) {
+        RTCOccludedArguments args = ctx2.setup_occluded_arguments(false);
+        for (auto &ray : _rays)
+            rtcOccluded1(scene, &ray.ray.ray, &args);
+        return;
+    }
+
+    RTCOccludedArguments args = ctx2.setup_occluded_arguments(true);
+    size_t base = 0;
+
+    if (embree_native_packet_width >= 16) {
+        while (base + 16 <= n) {
+            TraceOcclusionPacket<16, RTCRay16>(_rays, base, 16, &args, rtcOccluded16);
+            base += 16;
+        }
+    }
+    if (embree_native_packet_width >= 8) {
+        while (base + 8 <= n) {
+            TraceOcclusionPacket<8, RTCRay8>(_rays, base, 8, &args, rtcOccluded8);
+            base += 8;
+        }
+    }
+    while (base + 4 <= n) {
+        TraceOcclusionPacket<4, RTCRay4>(_rays, base, 4, &args, rtcOccluded4);
+        base += 4;
+    }
+    const size_t rem = n - base;
+    if (rem >= 2) {
+        TraceOcclusionPacket<4, RTCRay4>(_rays, base, rem, &args, rtcOccluded4);
+    } else if (rem == 1) {
+        RTCOccludedArguments args1 = ctx2.setup_occluded_arguments(false);
+        rtcOccluded1(scene, &_rays[base].ray.ray, &args1);
+    }
 }

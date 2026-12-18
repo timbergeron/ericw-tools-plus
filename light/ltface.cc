@@ -304,20 +304,38 @@ static bool Light_PointInAnySolid(const mbsp_t *bsp, const dmodelh2_t *self, con
     if (Light_PointInSolid(bsp, self, extended_content_flags, point))
         return true;
 
+    const bool self_is_world = (self == &bsp->dmodels[0]);
     auto *self_modelinfo = ModelInfoForModel(bsp, self - bsp->dmodels.data());
-    if (self_modelinfo->object_channel_mask.value() == CHANNEL_MASK_DEFAULT) {
+    const int self_channel = self_modelinfo->object_channel_mask.value();
+    bool tested_world = self_is_world;
+    if (!tested_world && self_channel == CHANNEL_MASK_DEFAULT) {
+        tested_world = true;
         if (Light_PointInWorld(bsp, extended_content_flags, point))
             return true;
     }
 
     for (const auto &modelinfo : tracelist) {
-        if (modelinfo->object_channel_mask.value() != self_modelinfo->object_channel_mask.value())
+        if (modelinfo->model == self)
+            continue;
+        if (tested_world && modelinfo->isWorld())
+            continue;
+        if (modelinfo->alpha.value() != 1.0f)
+            continue;
+        if (modelinfo->object_channel_mask.value() != self_channel)
             continue;
 
-        if (Light_PointInSolid(bsp, modelinfo->model, extended_content_flags, point - modelinfo->offset)) {
-            // Only mark occluded if the bmodel is fully opaque
-            if (modelinfo->alpha.value() == 1.0f)
-                return true;
+        const qvec3f local_pt = point - modelinfo->offset;
+        const dmodelh2_t *m = modelinfo->model;
+        if (!modelinfo->isWorld() && m->mins[0] <= m->maxs[0]) {
+            if (local_pt[0] < m->mins[0] - 2.0f || local_pt[0] > m->maxs[0] + 2.0f ||
+                local_pt[1] < m->mins[1] - 2.0f || local_pt[1] > m->maxs[1] + 2.0f ||
+                local_pt[2] < m->mins[2] - 2.0f || local_pt[2] > m->maxs[2] + 2.0f) {
+                continue;
+            }
+        }
+
+        if (Light_PointInSolid(bsp, m, extended_content_flags, local_pt)) {
+            return true;
         }
     }
 
@@ -431,8 +449,11 @@ static void CalcPoints(
     size_t num_points = surf->width * surf->height;
     surf->samples.resize(num_points);
 
-    const auto points = Face_Points(bsp, face);
-    const auto edgeplanes = MakeInwardFacingEdgePlanes(points);
+    const int this_facenum = Face_GetNum(bsp, face);
+    aabb3f sbounds;
+    size_t unocc = 0;
+    bool unif_norm = true;
+    qvec3f first_norm{};
 
     for (int t = 0; t < surf->height; t++) {
         for (int s = 0; s < surf->width; s++) {
@@ -453,10 +474,25 @@ static void CalcPoints(
             sample.realfacenum = res.m_actualFace != nullptr ? Face_GetNum(bsp, res.m_actualFace) : -1;
             sample.point = res.m_position + offset;
             sample.normal = res.m_interpolatedNormal;
+
+            if (!sample.occluded) {
+                sbounds += sample.point;
+                if (unocc == 0) {
+                    first_norm = sample.normal;
+                } else if (unif_norm && sample.normal != first_norm) {
+                    unif_norm = false;
+                }
+                unocc++;
+            }
         }
     }
 
-    if (dump_facenum == Face_GetNum(bsp, face)) {
+    surf->sample_bounds = sbounds;
+    surf->unoccluded_count = unocc;
+    surf->uniform_normal = (unocc > 0 && unif_norm);
+    surf->first_unoccluded_normal = first_norm;
+
+    if (dump_facenum == this_facenum) {
         CalcPoints_Debug(surf, bsp);
     }
 }
@@ -506,25 +542,17 @@ static const std::vector<uint8_t> *Mod_LeafPvs(const mbsp_t *bsp, const mleaf_t 
 static void CalcPvs(const mbsp_t *bsp, lightsurf_t *lightsurf)
 {
     if (!bsp->dvis.bits.size()) {
+        lightsurf->pvs_ptr = nullptr;
+        lightsurf->pvs_all_visible = false;
         return;
     }
 
-    const int pvssize = DecompressedVisSize(bsp);
-
-    // set lightsurf->pvs
-    uint8_t *pointpvs = (uint8_t *)alloca(pvssize);
-    lightsurf->pvs.resize(pvssize);
+    const size_t pvssize = DecompressedVisSize(bsp);
 
     if (lightsurf->modelinfo->isWorld()) {
-        size_t face_index = lightsurf->face - bsp->dfaces.data();
-
-        for (auto &leaf : bsp->dleafs) {
-            for (size_t surf = 0; surf < leaf.nummarksurfaces; surf++) {
-                if (bsp->dleaffaces[leaf.firstmarksurface + surf] == face_index) {
-                    lightsurf->leaves.push_back(&leaf);
-                }
-            }
-        }
+        const size_t face_index = lightsurf->face - bsp->dfaces.data();
+        const auto leaves = FaceToLeaves(face_index);
+        lightsurf->leaves.assign(leaves.begin(), leaves.end());
     } else {
         for (auto &sample : lightsurf->samples) {
             const mleaf_t *leaf = Light_PointInLeaf(bsp, sample.point);
@@ -533,29 +561,84 @@ static void CalcPvs(const mbsp_t *bsp, lightsurf_t *lightsurf)
                 lightsurf->leaves.push_back(leaf);
             }
         }
+        lightsurf->leaves.shrink_to_fit();
     }
 
-    for (auto &leaf : lightsurf->leaves) {
-        /* copy the pvs for this leaf into pointpvs */
-        Mod_LeafPvs(bsp, leaf, pointpvs);
+    // Precompute cullable vis bits for this surface's leaves (for fast SurfaceLight_VisCull)
+    lightsurf->leaf_vis_bits.clear();
+    lightsurf->leaf_vis_bits.reserve(lightsurf->leaves.size());
+    for (const mleaf_t *leaf : lightsurf->leaves) {
+        const int32_t vb = LeafVisBit(bsp, leaf);
+        if (vb != VIS_BIT_NEVER_CULL) {
+            lightsurf->leaf_vis_bits.push_back(vb);
+        }
+    }
 
-        if (bsp->loadversion->game->create_contents_from_native(leaf->contents).is_liquid()) {
-            // hack for when the sample point might be in an opaque liquid, blocking vis,
-            // but we typically want light to pass through these.
-            // see also VisCullEntity() which handles the case when the light emitter is in liquid.
-            for (int j = 0; j < pvssize; j++) {
-                lightsurf->pvs[j] |= 0xff;
-            }
+    const auto &uncompressed = UncompressedVis();
+    const bool has_clusters = bsp->loadversion->game->has_cluster_support;
+
+    // Collect distinct PVS buffers without copying when possible
+    const uint8_t *first_pvs = nullptr;
+    bool all_visible = false;
+    bool need_merge = false;
+
+    for (const mleaf_t *leaf : lightsurf->leaves) {
+        if (LeafIsLiquid(bsp, leaf)) {
+            all_visible = true;
             break;
         }
-
-        /* merge the pvs for this sample point into lightsurf->pvs */
-        for (int j = 0; j < pvssize; j++) {
-            lightsurf->pvs[j] |= pointpvs[j];
+        const int key = has_clusters ? leaf->cluster : leaf->visofs;
+        auto it = uncompressed.find(key);
+        if (it == uncompressed.end()) {
+            // Mod_LeafPvs returned all 0xFF when not found
+            all_visible = true;
+            break;
+        }
+        const uint8_t *ptr = it->second.data();
+        if (first_pvs == nullptr) {
+            first_pvs = ptr;
+        } else if (ptr != first_pvs) {
+            need_merge = true;
         }
     }
 
-    lightsurf->leaves.shrink_to_fit();
+    if (all_visible) {
+        lightsurf->pvs_all_visible = true;
+        lightsurf->pvs_ptr = nullptr;
+    } else if (!first_pvs) {
+        // No leaves at all -> all-zero PVS (exact match to original behavior)
+        lightsurf->pvs.assign(pvssize, 0);
+        lightsurf->pvs_ptr = lightsurf->pvs.data();
+        lightsurf->pvs_all_visible = false;
+    } else if (!need_merge) {
+        // Zero-copy shared pointer into UncompressedVis()!
+        lightsurf->pvs_ptr = first_pvs;
+        lightsurf->pvs_all_visible = false;
+    } else {
+        lightsurf->pvs.assign(first_pvs, first_pvs + pvssize);
+        uint8_t *dst = lightsurf->pvs.data();
+        for (const mleaf_t *leaf : lightsurf->leaves) {
+            const int key = has_clusters ? leaf->cluster : leaf->visofs;
+            auto it = uncompressed.find(key);
+            const uint8_t *src = it->second.data();
+            if (src == first_pvs) {
+                continue;
+            }
+            size_t j = 0;
+            for (; j + 8 <= pvssize; j += 8) {
+                uint64_t a, b;
+                memcpy(&a, dst + j, 8);
+                memcpy(&b, src + j, 8);
+                a |= b;
+                memcpy(dst + j, &a, 8);
+            }
+            for (; j < pvssize; j++) {
+                dst[j] |= src[j];
+            }
+        }
+        lightsurf->pvs_ptr = lightsurf->pvs.data();
+        lightsurf->pvs_all_visible = false;
+    }
 }
 
 static lightsurf_t Lightsurf_Init(const modelinfo_t *modelinfo, const settings::worldspawn_keys &cfg,
@@ -1103,7 +1186,7 @@ inline float Dirt_GetScaleFactor(const settings::worldspawn_keys &cfg, float occ
     }
 
     /* apply gain (does this even do much? heh) */
-    float outDirt = pow(occlusion, light_dirtgain);
+    float outDirt = (light_dirtgain == 1.0f) ? occlusion : powf(occlusion, light_dirtgain);
     if (outDirt > 1.0f) {
         outDirt = 1.0f;
     }
@@ -1173,25 +1256,40 @@ inline bool CullLight(const light_t *entity, const lightsurf_t *lightsurf)
     return fabs(GetLightValue(cfg, entity, dist)) <= light_options.gate.value();
 }
 
+static inline bool VisCullBit(const lightsurf_t *lightsurf, int32_t vis_bit)
+{
+    if (vis_bit == VIS_BIT_NEVER_CULL) {
+        return false;
+    }
+    if (lightsurf->pvs_all_visible) {
+        return vis_bit == VIS_BIT_ALWAYS_CULL;
+    }
+    if (lightsurf->pvs_ptr == nullptr) {
+        return false;
+    }
+    if (vis_bit == VIS_BIT_ALWAYS_CULL) {
+        return true;
+    }
+    return !(lightsurf->pvs_ptr[vis_bit >> 3] & (1 << (vis_bit & 7)));
+}
+
+static inline bool VisCullBitPtr(const uint8_t *pvs_ptr, int32_t vis_bit)
+{
+    if (pvs_ptr == nullptr || vis_bit == VIS_BIT_NEVER_CULL) {
+        return false;
+    }
+    if (vis_bit == VIS_BIT_ALWAYS_CULL) {
+        return true;
+    }
+    return !(pvs_ptr[vis_bit >> 3] & (1 << (vis_bit & 7)));
+}
+
 static bool VisCullEntity(const mbsp_t *bsp, const std::vector<uint8_t> &pvs, const mleaf_t *entleaf)
 {
     if (pvs.empty()) {
         return false;
     }
-    if (entleaf == nullptr) {
-        return false;
-    }
-
-    auto contents = bsp->loadversion->game->create_contents_from_native(entleaf->contents);
-
-    if (contents.is_solid() || contents.is_sky() || contents.is_liquid()) {
-        // the liquid case is because entleaf->contents might be in an opaque liquid,
-        // which we typically want light to pass through, but visdata would report that
-        // there's no visibility across the opaque liquid. so, skip culling and do the raytracing.
-        return false;
-    }
-
-    return !Pvs_LeafVisible(bsp, pvs, entleaf);
+    return VisCullBitPtr(pvs.data(), LeafVisBit(bsp, entleaf));
 }
 
 /*
@@ -1199,89 +1297,23 @@ static bool VisCullEntity(const mbsp_t *bsp, const std::vector<uint8_t> &pvs, co
  * LightFace_Entity
  * ================
  */
-static void LightFace_Entity(
-    const mbsp_t *bsp, const light_t *entity, lightsurf_t *lightsurf, lightmapdict_t *lightmaps)
+static void LightFace_FlushEntityBatch(const mbsp_t *bsp, lightsurf_t *lightsurf, lightmapdict_t *lightmaps,
+    raystream_occlusion_t &rs, int entity_style, int shadow_mask)
 {
-    const settings::worldspawn_keys &cfg = *lightsurf->cfg;
-    const modelinfo_t *modelinfo = lightsurf->modelinfo;
-    const qplane3f &plane = lightsurf->plane;
-
-    /* vis cull */
-    if (light_options.visapprox.value() == visapprox_t::VIS &&
-        entity->light_channel_mask.value() == CHANNEL_MASK_DEFAULT &&
-        entity->shadow_channel_mask.value() == CHANNEL_MASK_DEFAULT &&
-        VisCullEntity(bsp, lightsurf->pvs, entity->leaf)) {
+    const size_t N = rs.numPushedRays();
+    if (N == 0) {
         return;
     }
 
-    const float planedist = plane.distance_to(entity->origin.value());
-
-    /* don't bother with lights behind the surface.
-
-       if the surface is curved, the light may be behind the surface, but it may
-       still have a line of sight to a samplepoint, and that sample point's
-       normal may be facing such that it receives some light, so we can't use this
-       test in the curved case.
-    */
-    if (planedist < 0 && !entity->bleed.value() && !lightsurf->curved && !lightsurf->twosided) {
-        return;
-    }
-
-    /* sphere cull surface and light */
-    if (CullLight(entity, lightsurf)) {
-        return;
-    }
-
-    // check lighting channels
-    if (!(entity->light_channel_mask.value() & lightsurf->object_channel_mask)) {
-        return;
-    }
-
-    /*
-     * Check it for real
-     */
-    raystream_occlusion_t &rs = occlusion_stream;
-    rs.clearPushedRays();
-
-    for (int i = 0; i < lightsurf->samples.size(); i++) {
-        const auto &sample = lightsurf->samples[i];
-
-        if (sample.occluded)
-            continue;
-
-        const qvec3f &surfpoint = sample.point;
-        const qvec3f &surfnorm = sample.normal;
-
-        qvec3f surfpointToLightDir;
-        float surfpointToLightDist;
-        qvec3f color;
-        qvec3f normalcontrib;
-
-        GetLightContrib(cfg, entity, surfnorm, true, surfpoint, lightsurf->twosided, color, surfpointToLightDir,
-            normalcontrib, &surfpointToLightDist);
-
-        const float occlusion = Dirt_GetScaleFactor(cfg, sample.occlusion, entity, surfpointToLightDist, lightsurf);
-        color *= occlusion;
-
-        /* Quick distance check first */
-        if (fabs(LightSample_Brightness(color)) <= light_options.gate.value()) {
-            continue;
-        }
-
-        rs.pushRay(i, surfpoint, surfpointToLightDir, surfpointToLightDist, &color, &normalcontrib);
-    }
-
-    // don't need closest hit, just checking for occlusion between light and surface point
-    rs.tracePushedRaysOcclusion(modelinfo, entity->shadow_channel_mask.value());
+    rs.tracePushedRaysOcclusion(lightsurf->modelinfo, shadow_mask);
 #if 0
-    total_light_rays += rs.numPushedRays();
+    total_light_rays += N;
 #endif
 
-    int cached_style = entity->style.value();
-    lightmap_t *cached_lightmap = Lightmap_ForStyle(lightmaps, cached_style, lightsurf);
+    int cached_style = INVALID_LIGHTSTYLE;
+    lightmap_t *cached_lightmap = nullptr;
 
-    const int N = rs.numPushedRays();
-    for (int j = 0; j < N; j++) {
+    for (size_t j = 0; j < N; j++) {
         if (rs.getPushedRayOccluded(j)) {
             continue;
         }
@@ -1291,21 +1323,10 @@ static void LightFace_Entity(
 #endif
 
         const ray_io &ray = rs.getRay(j);
-
-        int i = ray.index;
+        const int i = ray.index;
 
         // check if we hit a dynamic shadow caster (only applies to style 0 lights)
-        //
-        // note, this still works even though we're doing an occlusion trace - closest
-        // hit doesn't matter. All that matters is whether there is a real (solid) occluder
-        // between the ray start and end.
-        //
-        // If there is, the light is fully blocked and we bail out above, regardless of any
-        // dynamic shadow casters that also might be along the ray.
-        //
-        // If not, then we are guaranteed to detect the dynamic shadow caster in the ray filter
-        // (if any), and handle it here.
-        int desired_style = entity->style.value();
+        int desired_style = entity_style;
         if (desired_style == 0) {
             desired_style = ray.dynamic_style;
         }
@@ -1323,6 +1344,190 @@ static void LightFace_Entity(
         sample.direction += ray.normalcontrib;
 
         Lightmap_Save(bsp, lightmaps, lightsurf, cached_lightmap, cached_style);
+    }
+
+    rs.clearPushedRays();
+}
+
+/*
+ * ================
+ * LightFace_EntityPush
+ * ================
+ */
+static void LightFace_EntityPush(const mbsp_t *bsp, const light_t *entity, lightsurf_t *lightsurf,
+    lightmapdict_t *lightmaps, raystream_occlusion_t &rs, int &batched_style, int &batched_shadowmask,
+    bool already_prefiltered)
+{
+    const settings::worldspawn_keys &cfg = *lightsurf->cfg;
+    const qplane3f &plane = lightsurf->plane;
+
+    if (!already_prefiltered) {
+        /* vis cull */
+        if (light_options.visapprox.value() == visapprox_t::VIS &&
+            entity->default_channels &&
+            VisCullBit(lightsurf, entity->vis_bit)) {
+            return;
+        }
+
+        const float planedist = plane.distance_to(entity->origin.value());
+        if (planedist < 0 && !entity->bleed.value() && !lightsurf->curved && !lightsurf->twosided) {
+            return;
+        }
+
+        // check lighting channels
+        if (!(entity->light_channel_mask.value() & lightsurf->object_channel_mask)) {
+            return;
+        }
+    }
+
+    /* sphere cull surface and light */
+    if (CullLight(entity, lightsurf)) {
+        return;
+    }
+
+    const int entity_style = entity->style.value();
+    const int entity_shadowmask = entity->shadow_channel_mask.value();
+    const bool batch_small = (lightsurf->unoccluded_count < 4);
+    if (rs.numPushedRays() > 0 && (!batch_small || entity_style != batched_style || entity_shadowmask != batched_shadowmask)) {
+        LightFace_FlushEntityBatch(bsp, lightsurf, lightmaps, rs, batched_style, batched_shadowmask);
+    }
+    batched_style = entity_style;
+    batched_shadowmask = entity_shadowmask;
+
+    const qvec3f entity_origin = entity->origin.value();
+    const light_formula_t formula = entity->formula.value();
+    const float light_val = entity->light.value();
+    const float falloff = entity->falloff.value();
+    const float atten = entity->atten.value();
+    const bool bleed = entity->bleed.value();
+    const float anglescale = entity->anglescale.value();
+    const qvec3f color_scaled = entity->color.value() * (1.0f / 255.0f);
+    const bool is_spotlight = entity->spotlight;
+    const qvec3f spotvec = entity->spotvec;
+    const float spotfalloff = entity->spotfalloff;
+    const float spotfalloff2 = entity->spotfalloff2;
+    const float inv_spot_range = is_spotlight ? (1.0f / (spotfalloff - spotfalloff2)) : 0.0f;
+    const bool has_projectedmip = (entity->projectedmip != nullptr);
+    const bool twosided = lightsurf->twosided;
+    const bool bleed_or_twosided = (bleed || twosided);
+    const float gate = light_options.gate.value();
+    const float scale_atten = cfg.scaledist.value() * atten;
+
+    // 0 = no dirt (always 1.0), 1 = use precomputed sample.dirtscale_default, 2 = custom per-entity dirt
+    int dirt_mode = 0;
+    if (dirt_in_use && !lightsurf->nodirt) {
+        const int ent_dirt = entity->dirt.value();
+        const bool use_dirt = (ent_dirt == 1) || (ent_dirt == 0 && cfg.dirt.value());
+        if (use_dirt) {
+            if (entity->dirtgain.value() == 0.0f && entity->dirtscale.value() == 0.0f &&
+                !(entity->dirt_on_radius.is_changed() && entity->dirt_off_radius.is_changed())) {
+                dirt_mode = 1;
+            } else {
+                dirt_mode = 2;
+            }
+        }
+    }
+
+    const size_t num_samples = lightsurf->samples.size();
+    for (size_t i = 0; i < num_samples; i++) {
+        const auto &sample = lightsurf->samples[i];
+
+        if (sample.occluded)
+            continue;
+
+        const qvec3f &surfpoint = sample.point;
+        const qvec3f &surfnorm = sample.normal;
+
+        qvec3f surfpointToLightDir = entity_origin - surfpoint;
+        const float dist_sq = qv::length2(surfpointToLightDir);
+        float surfpointToLightDist;
+        if (dist_sq < 0.01f) {
+            surfpointToLightDist = 0.1f;
+            surfpointToLightDir = {0, 0, 1};
+        } else {
+            surfpointToLightDist = std::sqrt(dist_sq);
+            surfpointToLightDir /= surfpointToLightDist;
+        }
+
+        float angle = qv::dot(surfpointToLightDir, surfnorm);
+        if (bleed_or_twosided && angle < 0.0f) {
+            angle = -angle;
+        }
+        if (angle < 0.0f) {
+            continue;
+        }
+        angle = (1.0f - anglescale) + (anglescale * angle);
+
+        float spotscale = 1.0f;
+        if (is_spotlight) {
+            const float sfalloff = qv::dot(spotvec, surfpointToLightDir);
+            if (sfalloff > spotfalloff) {
+                continue;
+            }
+            if (sfalloff > spotfalloff2) {
+                spotscale = 1.0f - (sfalloff - spotfalloff2) * inv_spot_range;
+            }
+        }
+
+        float base_val;
+        if (formula == LF_INFINITE || formula == LF_LOCALMIN) {
+            base_val = light_val;
+        } else if (formula == LF_LINEAR && falloff > 0.0f) {
+            if (falloff > surfpointToLightDist)
+                base_val = light_val * (1.0f - (surfpointToLightDist / falloff));
+            else
+                continue;
+        } else {
+            float value = scale_atten * surfpointToLightDist;
+            switch (formula) {
+                case LF_INVERSE: base_val = light_val / (value / LF_SCALE); break;
+                case LF_INVERSE2A: value += LF_SCALE; [[fallthrough]];
+                case LF_INVERSE2: base_val = light_val / ((value * value) / (LF_SCALE * LF_SCALE)); break;
+                case LF_LINEAR:
+                    if (light_val > 0.0f)
+                        base_val = (light_val - value > 0.0f) ? (light_val - value) : 0.0f;
+                    else
+                        base_val = (light_val + value < 0.0f) ? (light_val + value) : 0.0f;
+                    break;
+                case LF_QRAD3: {
+                    const float d = std::max(value, LF_SCALE);
+                    base_val = light_val / (d * d);
+                    break;
+                }
+                default: base_val = GetLightValue(cfg, formula, light_val, falloff, atten, surfpointToLightDist, LF_SCALE); break;
+            }
+        }
+
+        const float add = base_val * angle * spotscale;
+
+        qvec3f color;
+        if (has_projectedmip) {
+            qvec3f col{};
+            if (LightFace_SampleMipTex(entity->projectedmip, entity->projectionmatrix, surfpoint, col)) {
+                col *= color_scaled;
+            }
+            color = col * (add * (1.0f / 255.0f));
+        } else {
+            color = color_scaled * add;
+        }
+
+        if (dirt_mode == 1) {
+            color *= sample.dirtscale_default;
+        } else if (dirt_mode == 2) {
+            color *= Dirt_GetScaleFactor(cfg, sample.occlusion, entity, surfpointToLightDist, lightsurf);
+        }
+
+        /* Quick distance check first */
+        if (fabsf(LightSample_Brightness(color)) <= gate) {
+            continue;
+        }
+
+        const qvec3f normalcontrib = surfpointToLightDir * add;
+        rs.pushRay(static_cast<int>(i), surfpoint, surfpointToLightDir, surfpointToLightDist, &color, &normalcontrib);
+    }
+
+    if (lightsurf->unoccluded_count >= 4 || rs.numPushedRays() >= 64) {
+        LightFace_FlushEntityBatch(bsp, lightsurf, lightmaps, rs, batched_style, batched_shadowmask);
     }
 }
 
@@ -1370,25 +1575,46 @@ static void LightPoint_Entity(const mbsp_t *bsp, raystream_occlusion_t &rs, cons
     }
 }
 
+static inline bool SampleBoundsCanReachSkyBounds(const aabb3f &sb, const aabb3f &sky, const qvec3f &dir)
+{
+    float tmin = 0.0f;
+    float tmax = MAX_SKY_DIST;
+    const qvec3f &smin = sb.mins();
+    const qvec3f &smax = sb.maxs();
+    const qvec3f &kmin = sky.mins();
+    const qvec3f &kmax = sky.maxs();
+
+    for (int a = 0; a < 3; ++a) {
+        const float d = dir[a];
+        if (d > 1e-8f) {
+            const float inv = 1.0f / d;
+            tmin = std::max(tmin, (kmin[a] - smax[a]) * inv);
+            tmax = std::min(tmax, (kmax[a] - smin[a]) * inv);
+        } else if (d < -1e-8f) {
+            const float inv = 1.0f / d;
+            tmin = std::max(tmin, (kmax[a] - smin[a]) * inv);
+            tmax = std::min(tmax, (kmin[a] - smax[a]) * inv);
+        } else {
+            if (smax[a] < kmin[a] || smin[a] > kmax[a]) {
+                return false;
+            }
+        }
+        if (tmin > tmax) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /*
  * =============
- * LightFace_Sky
+ * LightFace_SkyList
  * =============
  */
-static void LightFace_Sky(const mbsp_t *bsp, const sun_t *sun, lightsurf_t *lightsurf, lightmapdict_t *lightmaps)
+static void LightFace_SkyList(
+    const mbsp_t *bsp, const std::vector<const sun_t *> &suns, lightsurf_t *lightsurf, lightmapdict_t *lightmaps)
 {
-    const settings::worldspawn_keys &cfg = *lightsurf->cfg;
-    const modelinfo_t *modelinfo = lightsurf->modelinfo;
-    const qplane3f &plane = lightsurf->plane;
-
-    // FIXME: Normalized sun vector should be stored in the sun_t. Also clarify which way the vector points (towards or
-    // away..)
-    // FIXME: Much of this is copied/pasted from LightFace_Entity, should probably be merged
-    qvec3f incoming = qv::normalize(sun->sunvec);
-
-    /* Don't bother if surface facing away from sun */
-    const float dp = qv::dot(incoming, plane.normal);
-    if (dp < -LIGHT_ANGLE_EPSILON && !lightsurf->curved && !lightsurf->twosided) {
+    if (suns.empty() || lightsurf->unoccluded_count == 0 || !Embree_HasSkyFaces()) {
         return;
     }
 
@@ -1397,108 +1623,171 @@ static void LightFace_Sky(const mbsp_t *bsp, const sun_t *sun, lightsurf_t *ligh
         return;
     }
 
-    /* Check each point... */
+    const modelinfo_t *modelinfo = lightsurf->modelinfo;
+    const qplane3f &plane = lightsurf->plane;
+    const aabb3f &sb = lightsurf->sample_bounds;
+    const aabb3f &sky_bounds = Embree_SkyBounds();
+    const bool check_plane = (!lightsurf->curved && !lightsurf->twosided);
+    const bool twosided = lightsurf->twosided;
+    const bool uniform_normal = lightsurf->uniform_normal;
+    const qvec3f &unif_norm = lightsurf->first_unoccluded_normal;
+    const float gate = light_options.gate.value();
+    const size_t num_samples = lightsurf->samples.size();
+    const bool batch_small_face = (lightsurf->unoccluded_count < 8);
+
     raystream_intersection_t &rs = intersection_stream;
     rs.clearPushedRays();
 
-    for (int i = 0; i < lightsurf->samples.size(); i++) {
-        const auto &sample = lightsurf->samples[i];
+    int batched_style = INVALID_LIGHTSTYLE;
+    const img::texture *batched_suntexture = nullptr;
 
-        if (sample.occluded)
-            continue;
-
-        const qvec3f &surfpoint = sample.point;
-        const qvec3f &surfnorm = sample.normal;
-
-        float angle = qv::dot(incoming, surfnorm);
-        if (lightsurf->twosided) {
-            if (angle < 0) {
-                angle = -angle;
-            }
+    auto flush_batch = [&]() {
+        const size_t N = rs.numPushedRays();
+        if (N == 0) {
+            return;
         }
 
-        angle = std::max(0.0f, angle);
+        rs.tracePushedRaysIntersection(modelinfo, CHANNEL_MASK_DEFAULT);
 
-        angle = (1.0f - sun->anglescale) + sun->anglescale * angle;
-        float value = angle * sun->sunlight;
+        int cached_style = INVALID_LIGHTSTYLE;
+        lightmap_t *cached_lightmap = nullptr;
 
-        if (sun->dirt) {
-            value *= Dirt_GetScaleFactor(cfg, sample.occlusion, NULL, 0.0f, lightsurf);
-        }
-
-        qvec3f color = sun->sunlight_color * (value / 255.0f);
-
-        /* Quick distance check first */
-        if (fabs(LightSample_Brightness(color)) <= light_options.gate.value()) {
-            continue;
-        }
-
-        qvec3f normalcontrib = incoming * value;
-
-        rs.pushRay(i, surfpoint, incoming, MAX_SKY_DIST, &color, &normalcontrib);
-    }
-
-    // We need to check if the first hit face is a sky face, so we need
-    // to test intersection (not occlusion)
-    rs.tracePushedRaysIntersection(modelinfo, CHANNEL_MASK_DEFAULT);
-
-    /* if sunlight is set, use a style 0 light map */
-    int cached_style = sun->style;
-    lightmap_t *cached_lightmap = Lightmap_ForStyle(lightmaps, cached_style, lightsurf);
-
-    const int N = rs.numPushedRays();
-#if 0
-    total_light_rays += N;
-#endif
-
-    for (int j = 0; j < N; j++) {
-        if (rs.getPushedRayHitType(j) != hittype_t::SKY) {
-            continue;
-        }
-
-        // check if we hit the wrong texture
-        if (sun->suntexture_value) {
-            const triinfo *face = rs.getPushedRayHitFaceInfo(j);
-            if (sun->suntexture_value != face->texture) {
+        for (size_t j = 0; j < N; j++) {
+            if (rs.getPushedRayHitType(j) != hittype_t::SKY) {
                 continue;
             }
+
+            if (batched_suntexture) {
+                const triinfo *face = rs.getPushedRayHitFaceInfo(j);
+                if (batched_suntexture != face->texture) {
+                    continue;
+                }
+            }
+
+            const ray_io &ray = rs.getRay(j);
+            const int i = ray.index;
+
+            int desired_style = batched_style;
+            if (desired_style == 0) {
+                desired_style = ray.dynamic_style;
+            }
+
+            if (desired_style != cached_style) {
+                cached_style = desired_style;
+                cached_lightmap = Lightmap_ForStyle(lightmaps, cached_style, lightsurf);
+            }
+
+            lightsample_t &sample = cached_lightmap->samples[i];
+
+            sample.color += rs.getPushedRayColor(j);
+            cached_lightmap->bounce_color += rs.getPushedRayColor(j);
+            sample.direction += ray.normalcontrib;
+
+            Lightmap_Save(bsp, lightmaps, lightsurf, cached_lightmap, cached_style);
         }
 
-        const ray_io &ray = rs.getRay(j);
-        const int i = ray.index;
+        rs.clearPushedRays();
+    };
 
-        // check if we hit a dynamic shadow caster
-        int desired_style = sun->style;
-        if (desired_style == 0) {
-            desired_style = ray.dynamic_style;
+    for (const sun_t *sun : suns) {
+        const qvec3f &incoming = sun->sunvec_normalized;
+
+        /* Don't bother if surface facing away from sun */
+        if (check_plane && qv::dot(incoming, plane.normal) < -LIGHT_ANGLE_EPSILON) {
+            continue;
         }
 
-        // if necessary, switch which lightmap we are writing to.
-        if (desired_style != cached_style) {
-            cached_style = desired_style;
-            cached_lightmap = Lightmap_ForStyle(lightmaps, cached_style, lightsurf);
+        /* Exact ray-AABB reject against all sky geometry */
+        if (!SampleBoundsCanReachSkyBounds(sb, sky_bounds, incoming)) {
+            continue;
         }
 
-        lightsample_t &sample = cached_lightmap->samples[i];
+        if (rs.numPushedRays() > 0 &&
+            (!batch_small_face || sun->style != batched_style || sun->suntexture_value != batched_suntexture)) {
+            flush_batch();
+        }
+        batched_style = sun->style;
+        batched_suntexture = sun->suntexture_value;
 
-        sample.color += rs.getPushedRayColor(j);
-        cached_lightmap->bounce_color += rs.getPushedRayColor(j);
-        sample.direction += ray.normalcontrib;
-#if 0
-        total_light_ray_hits++;
-#endif
+        const float anglescale = sun->anglescale;
+        const float sunlight = sun->sunlight;
+        const qvec3f sun_color_scaled = sun->sunlight_color * (1.0f / 255.0f);
+        const bool use_dirt = sun->dirt;
 
-        Lightmap_Save(bsp, lightmaps, lightsurf, cached_lightmap, cached_style);
+        if (uniform_normal) {
+            float angle = qv::dot(incoming, unif_norm);
+            if (twosided && angle < 0.0f) {
+                angle = -angle;
+            }
+            angle = std::max(0.0f, angle);
+            angle = (1.0f - anglescale) + anglescale * angle;
+            const float base_value = angle * sunlight;
+
+            if (!use_dirt) {
+                const qvec3f color = sun_color_scaled * base_value;
+                if (fabsf(LightSample_Brightness(color)) <= gate) {
+                    continue;
+                }
+                const qvec3f normalcontrib = incoming * base_value;
+                for (size_t i = 0; i < num_samples; i++) {
+                    const auto &sample = lightsurf->samples[i];
+                    if (sample.occluded)
+                        continue;
+                    rs.pushRay(static_cast<int>(i), sample.point, incoming, MAX_SKY_DIST, &color, &normalcontrib);
+                }
+            } else {
+                for (size_t i = 0; i < num_samples; i++) {
+                    const auto &sample = lightsurf->samples[i];
+                    if (sample.occluded)
+                        continue;
+                    const float value = base_value * sample.dirtscale_default;
+                    const qvec3f color = sun_color_scaled * value;
+                    if (fabsf(LightSample_Brightness(color)) <= gate) {
+                        continue;
+                    }
+                    const qvec3f normalcontrib = incoming * value;
+                    rs.pushRay(static_cast<int>(i), sample.point, incoming, MAX_SKY_DIST, &color, &normalcontrib);
+                }
+            }
+        } else {
+            for (size_t i = 0; i < num_samples; i++) {
+                const auto &sample = lightsurf->samples[i];
+                if (sample.occluded)
+                    continue;
+
+                float angle = qv::dot(incoming, sample.normal);
+                if (twosided && angle < 0.0f) {
+                    angle = -angle;
+                }
+                angle = std::max(0.0f, angle);
+                angle = (1.0f - anglescale) + anglescale * angle;
+                float value = angle * sunlight;
+                if (use_dirt) {
+                    value *= sample.dirtscale_default;
+                }
+
+                const qvec3f color = sun_color_scaled * value;
+                if (fabsf(LightSample_Brightness(color)) <= gate) {
+                    continue;
+                }
+
+                const qvec3f normalcontrib = incoming * value;
+                rs.pushRay(static_cast<int>(i), sample.point, incoming, MAX_SKY_DIST, &color, &normalcontrib);
+            }
+        }
+
+        if (!batch_small_face || rs.numPushedRays() >= 64) {
+            flush_batch();
+        }
     }
+
+    flush_batch();
 }
 
 static void LightPoint_Sky(const mbsp_t *bsp, raystream_intersection_t &rs, const sun_t *sun, const qvec3f &surfpoint,
     lightgrid_samples_t &result)
 {
-    // FIXME: Normalized sun vector should be stored in the sun_t. Also clarify which way the vector points (towards or
-    // away..)
-    // FIXME: Much of this is copied/pasted from LightFace_Entity, should probably be merged
-    qvec3f incoming = qv::normalize(sun->sunvec);
+    const qvec3f &incoming = sun->sunvec_normalized;
 
     rs.clearPushedRays();
 
@@ -1670,7 +1959,7 @@ static void LightFace_Min(const mbsp_t *bsp, const mface_t *face, const qvec3f &
 
         float value = light;
         if (cfg.minlight_dirt.value()) {
-            value *= Dirt_GetScaleFactor(cfg, surf_sample.occlusion, NULL, 0.0f, lightsurf);
+            value *= surf_sample.dirtscale_default;
         }
         if (cfg.addminlight.value()) {
             sample.color += color * (value / 255.0f);
@@ -1704,15 +1993,8 @@ static void LightFace_LocalMin(
         return;
 
     /* Cast rays for local minlight entities */
-    for (const auto &entity : GetLights()) {
-        if (entity->getFormula() != LF_LOCALMIN) {
-            continue;
-        }
-        if (entity->nostaticlight.value()) {
-            continue;
-        }
-
-        if (CullLight(entity.get(), lightsurf)) {
+    for (const light_t *entity : GetLocalMinLights()) {
+        if (CullLight(entity, lightsurf)) {
             continue;
         }
 
@@ -1761,7 +2043,7 @@ static void LightFace_LocalMin(
             lightsample_t &sample = lightmap->samples[i];
 
             value *= Dirt_GetScaleFactor(
-                cfg, lightsurf->samples[i].occlusion, entity.get(), 0.0 /* TODO: pass distance */, lightsurf);
+                cfg, lightsurf->samples[i].occlusion, entity, 0.0 /* TODO: pass distance */, lightsurf);
             if (cfg.addminlight.value()) {
                 sample.color += entity->color.value() * (value / 255.0f);
                 hit = true;
@@ -1778,6 +2060,40 @@ static void LightFace_LocalMin(
             Lightmap_Save(bsp, lightmaps, lightsurf, lightmap, entity->style.value());
         }
     }
+}
+
+static std::mutex automin_cache_mutex;
+static std::unordered_map<const modelinfo_t *, lightgrid_samples_t> automin_cache;
+
+static lightgrid_samples_t GetCachedAutoMinSamples(const mbsp_t *bsp, const modelinfo_t *modelinfo)
+{
+    {
+        std::lock_guard<std::mutex> lock(automin_cache_mutex);
+        auto it = automin_cache.find(modelinfo);
+        if (it != automin_cache.end()) {
+            return it->second;
+        }
+    }
+
+    qvec3f center = (modelinfo->model->mins + modelinfo->model->maxs) / 2;
+    if (!modelinfo->autominlight_target.value().empty()) {
+        for (auto &entity : GetEntdicts()) {
+            if (entity.get("targetname") == modelinfo->autominlight_target.value()) {
+                qvec3f point{};
+                entity.get_vector("origin", point);
+                center = point;
+                break;
+            }
+        }
+    }
+
+    auto grid_samples = FixPointAndCalcLightgrid(bsp, center);
+
+    {
+        std::lock_guard<std::mutex> lock(automin_cache_mutex);
+        automin_cache.emplace(modelinfo, grid_samples);
+    }
+    return grid_samples;
 }
 
 static void LightFace_AutoMin(const mbsp_t *bsp, const mface_t *face, lightsurf_t *lightsurf, lightmapdict_t *lightmaps)
@@ -1808,20 +2124,7 @@ static void LightFace_AutoMin(const mbsp_t *bsp, const mface_t *face, lightsurf_
     }
 
     // we are going to apply at least some
-
-    qvec3f center = (modelinfo->model->mins + modelinfo->model->maxs) / 2;
-    if (!modelinfo->autominlight_target.value().empty()) {
-        for (auto &entity : GetEntdicts()) {
-            if (entity.get("targetname") == modelinfo->autominlight_target.value()) {
-                qvec3f point{};
-                entity.get_vector("origin", point);
-                center = point;
-                break;
-            }
-        }
-    }
-
-    auto grid_samples = FixPointAndCalcLightgrid(bsp, center);
+    auto grid_samples = GetCachedAutoMinSamples(bsp, modelinfo);
 
     if (!grid_samples.occluded) {
         // process each of the captured styles
@@ -1863,7 +2166,7 @@ static void LightFace_DirtDebug(const mbsp_t *bsp, const lightsurf_t *lightsurf,
     /* Overwrite each point with the dirt value for that sample... */
     for (int i = 0; i < lightsurf->samples.size(); i++) {
         lightsample_t &sample = lightmap->samples[i];
-        const float light = 255 * Dirt_GetScaleFactor(cfg, lightsurf->samples[i].occlusion, nullptr, 0.0f, lightsurf);
+        const float light = 255 * lightsurf->samples[i].dirtscale_default;
         sample.color = {light};
     }
 
@@ -1980,11 +2283,14 @@ SurfaceLight_SphereCull(const surfacelight_t *vpl, const lightsurf_t *lightsurf,
     return qv::gate(color, (float)bouncelight_gate);
 }
 
-static bool SurfaceLight_VisCull(const mbsp_t *bsp, const std::vector<uint8_t> *pvs, const lightsurf_t *lightsurf_b)
+static inline bool SurfaceLight_VisCull(const lightsurf_t *lightsurf_a, const lightsurf_t *lightsurf_b)
 {
-    if (pvs && light_options.visapprox.value() == visapprox_t::VIS) {
-        for (auto &leaf : lightsurf_b->leaves) {
-            if (VisCullEntity(bsp, *pvs, leaf)) {
+    if (light_options.visapprox.value() == visapprox_t::VIS) {
+        if (lightsurf_a->pvs_ptr == nullptr && !lightsurf_a->pvs_all_visible) {
+            return false;
+        }
+        for (int32_t vb : lightsurf_b->leaf_vis_bits) {
+            if (VisCullBit(lightsurf_a, vb)) {
                 return true;
             }
         }
@@ -1993,10 +2299,522 @@ static bool SurfaceLight_VisCull(const mbsp_t *bsp, const std::vector<uint8_t> *
     return false;
 }
 
+static inline bool SurfaceLight_VisCull(const std::vector<uint8_t> *pvs, const lightsurf_t *lightsurf_b)
+{
+    if (pvs && !pvs->empty() && light_options.visapprox.value() == visapprox_t::VIS) {
+        const uint8_t *ptr = pvs->data();
+        for (int32_t vb : lightsurf_b->leaf_vis_bits) {
+            if (VisCullBitPtr(ptr, vb)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+// ============================================================================
+// Flat Cache-Friendly Binary BVH for Entity Lights and Surface/Bounce VPLs
+// ============================================================================
+
+struct flat_bvh_node_t
+{
+    qvec3f mins;
+    uint32_t left_or_first; // if count == 0: left child index (right = left + 1); else first item index
+    qvec3f maxs;
+    uint32_t count; // 0 = internal node, >0 = leaf count
+};
+
+template<typename Item>
+class flat_aabb_bvh_t
+{
+public:
+    std::vector<flat_bvh_node_t> nodes;
+    std::vector<Item> items;
+
+    void clear()
+    {
+        nodes.clear();
+        items.clear();
+    }
+
+    bool empty() const { return nodes.empty(); }
+
+    void build(std::vector<Item> &&input_items)
+    {
+        nodes.clear();
+        items = std::move(input_items);
+        if (items.empty()) {
+            return;
+        }
+        nodes.reserve(items.size() / 3 + 4);
+        nodes.emplace_back();
+        build_node(0, 0, static_cast<uint32_t>(items.size()));
+    }
+
+    template<typename Visitor>
+    void query_box(const aabb3f &qbox, Visitor &&visit) const
+    {
+        if (nodes.empty()) {
+            return;
+        }
+        const qvec3f &qmin = qbox.mins();
+        const qvec3f &qmax = qbox.maxs();
+
+        uint32_t stack[64];
+        int sp = 0;
+        stack[sp++] = 0;
+
+        while (sp > 0) {
+            const flat_bvh_node_t &node = nodes[stack[--sp]];
+            if (node.maxs[0] < qmin[0] || node.mins[0] > qmax[0] || node.maxs[1] < qmin[1] || node.mins[1] > qmax[1] ||
+                node.maxs[2] < qmin[2] || node.mins[2] > qmax[2]) {
+                continue;
+            }
+            if (node.count > 0) {
+                const uint32_t end = node.left_or_first + node.count;
+                for (uint32_t i = node.left_or_first; i < end; ++i) {
+                    visit(items[i]);
+                }
+            } else {
+                const uint32_t left = node.left_or_first;
+                stack[sp++] = left + 1;
+                stack[sp++] = left;
+            }
+        }
+    }
+
+    template<typename Visitor>
+    void query_point(const qvec3f &pt, Visitor &&visit) const
+    {
+        if (nodes.empty()) {
+            return;
+        }
+        uint32_t stack[64];
+        int sp = 0;
+        stack[sp++] = 0;
+
+        while (sp > 0) {
+            const flat_bvh_node_t &node = nodes[stack[--sp]];
+            if (pt[0] < node.mins[0] || pt[0] > node.maxs[0] || pt[1] < node.mins[1] || pt[1] > node.maxs[1] ||
+                pt[2] < node.mins[2] || pt[2] > node.maxs[2]) {
+                continue;
+            }
+            if (node.count > 0) {
+                const uint32_t end = node.left_or_first + node.count;
+                for (uint32_t i = node.left_or_first; i < end; ++i) {
+                    visit(items[i]);
+                }
+            } else {
+                const uint32_t left = node.left_or_first;
+                stack[sp++] = left + 1;
+                stack[sp++] = left;
+            }
+        }
+    }
+
+private:
+    static constexpr uint32_t LEAF_SIZE = 8;
+
+    void build_node(uint32_t node_idx, uint32_t start, uint32_t end)
+    {
+        qvec3f bmin{FLT_MAX, FLT_MAX, FLT_MAX};
+        qvec3f bmax{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+        qvec3f cmin{FLT_MAX, FLT_MAX, FLT_MAX};
+        qvec3f cmax{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+
+        for (uint32_t i = start; i < end; ++i) {
+            const aabb3f &b = items[i].query_bounds;
+            bmin = qv::min(bmin, b.mins());
+            bmax = qv::max(bmax, b.maxs());
+            const qvec3f c = (b.mins() + b.maxs()) * 0.5f;
+            cmin = qv::min(cmin, c);
+            cmax = qv::max(cmax, c);
+        }
+
+        nodes[node_idx].mins = bmin;
+        nodes[node_idx].maxs = bmax;
+
+        const uint32_t count = end - start;
+        if (count <= LEAF_SIZE) {
+            nodes[node_idx].left_or_first = start;
+            nodes[node_idx].count = count;
+            return;
+        }
+
+        const qvec3f extent = cmax - cmin;
+        int axis = 0;
+        if (extent[1] > extent[axis])
+            axis = 1;
+        if (extent[2] > extent[axis])
+            axis = 2;
+
+        if (extent[axis] <= 1e-4f) {
+            nodes[node_idx].left_or_first = start;
+            nodes[node_idx].count = count;
+            return;
+        }
+
+        const uint32_t mid = start + count / 2;
+        std::nth_element(items.begin() + start, items.begin() + mid, items.begin() + end,
+            [axis](const Item &a, const Item &b) {
+                return (a.query_bounds.mins()[axis] + a.query_bounds.maxs()[axis]) <
+                       (b.query_bounds.mins()[axis] + b.query_bounds.maxs()[axis]);
+            });
+
+        const uint32_t left_idx = static_cast<uint32_t>(nodes.size());
+        nodes.emplace_back();
+        nodes.emplace_back();
+        nodes[node_idx].left_or_first = left_idx;
+        nodes[node_idx].count = 0;
+
+        build_node(left_idx, start, mid);
+        build_node(left_idx + 1, mid, end);
+    }
+};
+
+struct compact_entity_light_t
+{
+    aabb3f query_bounds;
+    qvec3f origin;
+    int32_t vis_bit;
+    int32_t light_channel_mask;
+    uint32_t orig_index;
+    bool default_channels;
+    bool bleed;
+    const light_t *entity;
+};
+
+struct entity_light_accel_t
+{
+    flat_aabb_bvh_t<compact_entity_light_t> bvh;
+    std::vector<const light_t *> unbounded;
+    bool built = false;
+
+    void clear()
+    {
+        bvh.clear();
+        unbounded.clear();
+        built = false;
+    }
+};
+
+static entity_light_accel_t pos_light_accel;
+static entity_light_accel_t neg_light_accel;
+
+static float ComputeEntityLightMaxRadius(const settings::worldspawn_keys &cfg, const light_t *entity)
+{
+    const light_formula_t formula = entity->getFormula();
+    if (formula == LF_INFINITE || formula == LF_LOCALMIN) {
+        return std::numeric_limits<float>::infinity();
+    }
+
+    const float L_raw = fabsf(entity->light.value());
+    const float color_scale =
+        std::max(1.0f, fabsf(LightSample_Brightness(entity->color.value())) * (1.0f / 255.0f) *
+                           (entity->projectedmip ? 2.0f : 1.0f));
+    const float L = L_raw * color_scale;
+    const float g = light_options.gate.value();
+    const float falloff = entity->falloff.value();
+    const float scale = cfg.scaledist.value() * entity->atten.value();
+
+    if (L == 0.0f) {
+        return 0.0f;
+    }
+
+    float r = std::numeric_limits<float>::infinity();
+    switch (formula) {
+        case LF_LINEAR:
+            if (falloff > 0.0f) {
+                r = (g > 0.0f && L > g) ? falloff * (1.0f - (g / L)) : (L <= g ? 0.0f : falloff);
+            } else if (scale > 0.0f) {
+                r = std::max(0.0f, (L - std::max(0.0f, g)) / scale);
+            }
+            break;
+        case LF_INVERSE:
+            if (scale > 0.0f && g > 0.0f) {
+                r = (L * LF_SCALE) / (g * scale);
+            }
+            break;
+        case LF_INVERSE2:
+            if (scale > 0.0f && g > 0.0f) {
+                r = (LF_SCALE / scale) * std::sqrt(L / g);
+            }
+            break;
+        case LF_INVERSE2A:
+            if (scale > 0.0f && g > 0.0f) {
+                r = std::max(0.0f, (LF_SCALE * std::sqrt(L / g) - LF_SCALE) / scale);
+            }
+            break;
+        case LF_QRAD3:
+            if (scale > 0.0f && g > 0.0f) {
+                if (L <= g * LF_SCALE * LF_SCALE) {
+                    r = 0.0f;
+                } else {
+                    r = std::sqrt(L / g) / scale;
+                }
+            }
+            break;
+        default: break;
+    }
+
+    if (std::isfinite(r)) {
+        r = r * 1.001f + 2.0f;
+    }
+    return r;
+}
+
+static void BuildOneEntityLightAccel(
+    const settings::worldspawn_keys &cfg, const std::vector<const light_t *> &lights, entity_light_accel_t &accel)
+{
+    accel.clear();
+    std::vector<compact_entity_light_t> bounded;
+    bounded.reserve(lights.size());
+
+    const bool use_rays_bounds = (light_options.visapprox.value() == visapprox_t::RAYS);
+
+    for (uint32_t idx = 0; idx < lights.size(); ++idx) {
+        const light_t *entity = lights[idx];
+        const float max_r = ComputeEntityLightMaxRadius(cfg, entity);
+
+        aabb3f qbounds;
+        bool has_bounds = false;
+        if (std::isfinite(max_r)) {
+            const qvec3f &org = entity->origin.value();
+            const qvec3f ext{max_r, max_r, max_r};
+            qbounds = aabb3f(org - ext, org + ext);
+            has_bounds = true;
+        }
+        if (use_rays_bounds && entity->default_channels) {
+            if (has_bounds) {
+                qvec3f mn = qv::max(qbounds.mins(), entity->bounds.mins() - qvec3f{0.01f});
+                qvec3f mx = qv::min(qbounds.maxs(), entity->bounds.maxs() + qvec3f{0.01f});
+                if (mn[0] > mx[0] || mn[1] > mx[1] || mn[2] > mx[2]) {
+                    continue; // empty intersection
+                }
+                qbounds = aabb3f(mn, mx);
+            } else {
+                qbounds = aabb3f(entity->bounds.mins() - qvec3f{0.01f}, entity->bounds.maxs() + qvec3f{0.01f});
+                has_bounds = true;
+            }
+        }
+
+        if (!has_bounds) {
+            accel.unbounded.push_back(entity);
+        } else {
+            bounded.push_back(compact_entity_light_t{
+                .query_bounds = qbounds,
+                .origin = entity->origin.value(),
+                .vis_bit = entity->vis_bit,
+                .light_channel_mask = entity->light_channel_mask.value(),
+                .orig_index = idx,
+                .default_channels = entity->default_channels,
+                .bleed = entity->bleed.value(),
+                .entity = entity,
+            });
+        }
+    }
+
+    accel.bvh.build(std::move(bounded));
+    accel.built = true;
+}
+
+void BuildEntityLightAccel(const settings::worldspawn_keys &cfg)
+{
+    BuildOneEntityLightAccel(cfg, GetPositiveLights(), pos_light_accel);
+    BuildOneEntityLightAccel(cfg, GetNegativeLights(), neg_light_accel);
+}
+
+struct compact_vpl_t
+{
+    aabb3f query_bounds;
+    aabb3f points_bounds;
+    qvec3f pos;
+    qvec3f surfnormal;
+    float max_cull_dist;
+    float point_max_dist;
+    const lightsurf_t *surf;
+    const surfacelight_t::per_style_t *style;
+    uint32_t orig_index;
+    bool omnidirectional;
+};
+
+struct vpl_accel_t
+{
+    flat_aabb_bvh_t<compact_vpl_t> bvh;
+    std::vector<compact_vpl_t> unbounded;
+    std::optional<size_t> bounce_depth;
+    float standard_scale = 0.0f;
+    float sky_scale = 0.0f;
+    float hotspot_clamp = 0.0f;
+    bool query_uses_rays_bounds = false;
+    bool built = false;
+
+    void clear()
+    {
+        bvh.clear();
+        unbounded.clear();
+        built = false;
+    }
+};
+
+static vpl_accel_t active_vpl_accel;
+
+void BuildVplAccel(const settings::worldspawn_keys &cfg, std::optional<size_t> bounce_depth, float standard_scale,
+    float sky_scale, float hotspot_clamp)
+{
+    active_vpl_accel.clear();
+    active_vpl_accel.bounce_depth = bounce_depth;
+    active_vpl_accel.standard_scale = standard_scale;
+    active_vpl_accel.sky_scale = sky_scale;
+    active_vpl_accel.hotspot_clamp = hotspot_clamp;
+
+    const float surflight_gate = light_options.emissivequality.value() == emissivequality_t::HIGH ? 0.0f : 0.01f;
+    const bool use_rays_bounds = (light_options.visapprox.value() == visapprox_t::RAYS);
+    active_vpl_accel.query_uses_rays_bounds = use_rays_bounds;
+
+    std::vector<compact_vpl_t> bounded;
+    bounded.reserve(EmissiveLightSurfaces().size());
+
+    uint32_t orig_idx = 0;
+    const float scaledist = cfg.scaledist.value();
+    const float surf_scale_std = cfg.surflightscale.value();
+    const float surf_scale_sky = cfg.surflightskyscale.value();
+    const float skydist = cfg.surflightskydist.value();
+
+    for (const lightsurf_t *surf_ptr : EmissiveLightSurfaces()) {
+        const surfacelight_t &vpl = *surf_ptr->vpl;
+        if (vpl.points.empty()) {
+            continue;
+        }
+
+        aabb3f pbounds;
+        for (const qvec3f &pt : vpl.points) {
+            pbounds += pt;
+        }
+
+        for (const auto &vpl_setting : vpl.styles) {
+            if (vpl_setting.bounce_level != bounce_depth) {
+                continue;
+            }
+
+            float max_cull_dist = std::numeric_limits<float>::infinity();
+            float point_max_dist = std::numeric_limits<float>::infinity();
+            if (surflight_gate > 0.0f) {
+                const float max_c =
+                    std::max({fabsf(vpl_setting.color[0]), fabsf(vpl_setting.color[1]), fabsf(vpl_setting.color[2])});
+                const float scale_atten = scaledist * vpl_setting.atten;
+
+                // 1) Exact SurfaceLight_SphereCull bound (uses totalintensity and cfg.surflightscale)
+                const float s_sphere = vpl_setting.omnidirectional ? surf_scale_sky : surf_scale_std;
+                const float num_sphere = max_c * fabsf(vpl_setting.totalintensity) * fabsf(s_sphere);
+                if (num_sphere <= surflight_gate * hotspot_clamp * hotspot_clamp) {
+                    continue; // Always culled by SurfaceLight_SphereCull even at dist == 0
+                }
+                if (scale_atten > 0.0f) {
+                    max_cull_dist = std::sqrt(num_sphere / surflight_gate) / scale_atten;
+                    max_cull_dist = max_cull_dist * 1.001f + 1.0f;
+                }
+
+                // 2) Exact per-VPL-point ray gate bound (uses per-point intensity and actual standard_scale/sky_scale)
+                const float s_pt = vpl_setting.omnidirectional ? sky_scale : standard_scale;
+                const float max_dp = vpl_setting.omnidirectional ? 0.5f : 1.0f;
+                const float num_pt = max_c * fabsf(vpl_setting.intensity) * fabsf(s_pt) * max_dp;
+                if (num_pt <= surflight_gate * hotspot_clamp * hotspot_clamp) {
+                    continue; // No individual VPL point can ever pass !qv::gate(indirect, surflight_gate)
+                }
+                if (scale_atten > 0.0f) {
+                    float r = std::sqrt(num_pt / surflight_gate) / scale_atten;
+                    if (vpl_setting.omnidirectional) {
+                        r = std::max(0.0f, r - skydist);
+                    }
+                    point_max_dist = r * 1.001f + 1.0f;
+                }
+            }
+
+            compact_vpl_t entry;
+            entry.points_bounds = pbounds;
+            entry.pos = vpl.pos;
+            entry.surfnormal = vpl.surfnormal;
+            entry.max_cull_dist = max_cull_dist;
+            entry.point_max_dist = point_max_dist;
+            entry.surf = surf_ptr;
+            entry.style = &vpl_setting;
+            entry.orig_index = orig_idx++;
+            entry.omnidirectional = vpl_setting.omnidirectional;
+
+            aabb3f qb;
+            bool has_qb = false;
+            if (std::isfinite(point_max_dist)) {
+                const qvec3f ext{point_max_dist, point_max_dist, point_max_dist};
+                qb = aabb3f(pbounds.mins() - ext, pbounds.maxs() + ext);
+                has_qb = true;
+            }
+            if (use_rays_bounds) {
+                const aabb3f rb(vpl.bounds.mins() - qvec3f{0.01f}, vpl.bounds.maxs() + qvec3f{0.01f});
+                if (has_qb) {
+                    const qvec3f mn = qv::max(qb.mins(), rb.mins());
+                    const qvec3f mx = qv::min(qb.maxs(), rb.maxs());
+                    if (mn[0] > mx[0] || mn[1] > mx[1] || mn[2] > mx[2]) {
+                        continue;
+                    }
+                    qb = aabb3f(mn, mx);
+                } else {
+                    qb = rb;
+                    has_qb = true;
+                }
+            }
+
+            if (has_qb) {
+                entry.query_bounds = qb;
+                bounded.push_back(entry);
+            } else {
+                active_vpl_accel.unbounded.push_back(entry);
+            }
+        }
+    }
+
+    active_vpl_accel.bvh.build(std::move(bounded));
+    active_vpl_accel.built = true;
+}
+
+static inline float AabbMinDistSq(const aabb3f &b, const qvec3f &pt)
+{
+    float d2 = 0.0f;
+    for (int a = 0; a < 3; ++a) {
+        if (pt[a] < b.mins()[a]) {
+            const float d = b.mins()[a] - pt[a];
+            d2 += d * d;
+        } else if (pt[a] > b.maxs()[a]) {
+            const float d = pt[a] - b.maxs()[a];
+            d2 += d * d;
+        }
+    }
+    return d2;
+}
+
+static inline float AabbSupportMax(const aabb3f &b, const qvec3f &dir)
+{
+    return (dir[0] >= 0.0f ? b.maxs()[0] : b.mins()[0]) * dir[0] +
+           (dir[1] >= 0.0f ? b.maxs()[1] : b.mins()[1]) * dir[1] +
+           (dir[2] >= 0.0f ? b.maxs()[2] : b.mins()[2]) * dir[2];
+}
+
+static inline float AabbSupportMin(const aabb3f &b, const qvec3f &dir)
+{
+    return (dir[0] >= 0.0f ? b.mins()[0] : b.maxs()[0]) * dir[0] +
+           (dir[1] >= 0.0f ? b.mins()[1] : b.maxs()[1]) * dir[1] +
+           (dir[2] >= 0.0f ? b.mins()[2] : b.maxs()[2]) * dir[2];
+}
+
 static void // mxd
 LightFace_SurfaceLight(const mbsp_t *bsp, lightsurf_t *lightsurf, lightmapdict_t *lightmaps,
     std::optional<size_t> bounce_depth, float standard_scale, float sky_scale, float hotspot_clamp)
 {
+    if (lightsurf->unoccluded_count == 0) {
+        return;
+    }
+
     const settings::worldspawn_keys &cfg = *lightsurf->cfg;
     const float surflight_gate = light_options.emissivequality.value() == emissivequality_t::HIGH ? 0.0f : 0.01f;
 
@@ -2005,98 +2823,238 @@ LightFace_SurfaceLight(const mbsp_t *bsp, lightsurf_t *lightsurf, lightmapdict_t
         return;
     }
 
-    for (const auto &surf_ptr : EmissiveLightSurfaces()) {
-        auto &vpl = *surf_ptr->vpl.get();
+    const aabb3f &sb = lightsurf->sample_bounds;
+    const qvec3f sb_center = (sb.mins() + sb.maxs()) * 0.5f;
+    const float sb_half_diag = qv::length(sb.maxs() - sb.mins()) * 0.5f;
+    const bool use_vis_cull = (light_options.visapprox.value() == visapprox_t::VIS);
+    const bool check_surf_plane = (lightsurf->uniform_normal && !lightsurf->twosided);
+    const qvec3f &sn = lightsurf->first_unoccluded_normal;
+    const float min_s_along_sn = check_surf_plane ? AabbSupportMin(sb, sn) : 0.0f;
+    const float scaledist = cfg.scaledist.value();
+    const float skydist = cfg.surflightskydist.value();
 
-        for (const auto &vpl_setting : surf_ptr->vpl->styles) {
+    // Compact unoccluded samples into L1-friendly AoS array once for all VPLs
+    struct compact_sample_t
+    {
+        qvec3f point;
+        qvec3f normal;
+        int index;
+    };
+    thread_local static std::vector<compact_sample_t> unocc_samples;
+    unocc_samples.clear();
+    unocc_samples.reserve(lightsurf->unoccluded_count);
+    for (size_t i = 0; i < lightsurf->samples.size(); ++i) {
+        const auto &s = lightsurf->samples[i];
+        if (!s.occluded) {
+            unocc_samples.push_back(compact_sample_t{s.point, s.normal, static_cast<int>(i)});
+        }
+    }
+    const compact_sample_t *cs_ptr = unocc_samples.data();
+    const size_t cs_count = unocc_samples.size();
+    const bool use_normal = !lightsurf->twosided;
+    const bool batch_small_vpl = (cs_count < 8);
 
-            if (vpl_setting.bounce_level != bounce_depth)
+    raystream_occlusion_t &rs = occlusion_stream;
+    int batched_style = INVALID_LIGHTSTYLE;
+    rs.clearPushedRays();
+
+    auto flush_batch = [&]() {
+        const size_t numrays = rs.numPushedRays();
+        if (!numrays) {
+            return;
+        }
+
+        rs.tracePushedRaysOcclusion(lightsurf->modelinfo, CHANNEL_MASK_DEFAULT);
+
+        lightmap_t *lightmap = nullptr;
+        for (size_t j = 0; j < numrays; j++) {
+            if (rs.getPushedRayOccluded(j))
                 continue;
-            else if (SurfaceLight_SphereCull(&vpl, lightsurf, vpl_setting, surflight_gate, hotspot_clamp))
-                continue;
-            else if (SurfaceLight_VisCull(bsp, &lightsurf->pvs, surf_ptr))
-                continue;
 
-            raystream_occlusion_t &rs = occlusion_stream;
+            if (!lightmap) {
+                lightmap = Lightmap_ForStyle(lightmaps, batched_style, lightsurf);
+            }
 
-            for (int c = 0; c < vpl.points.size(); c++) {
-                rs.clearPushedRays();
+            const ray_io &ray = rs.getRay(j);
+            const int i = ray.index;
+            qvec3f indirect = rs.getPushedRayColor(j);
 
-                for (int i = 0; i < lightsurf->samples.size(); i++) {
-                    const auto &sample = lightsurf->samples[i];
+            // Use dirt scaling on the surface lighting.
+            indirect *= lightsurf->samples[i].dirtscale_default;
 
-                    if (sample.occluded)
-                        continue;
+            lightsample_t &sample = lightmap->samples[i];
+            sample.color += indirect;
+            lightmap->bounce_color += indirect;
+        }
 
-                    const qvec3f &lightsurf_pos = sample.point;
-                    const qvec3f &lightsurf_normal = sample.normal;
+        if (lightmap) {
+            Lightmap_Save(bsp, lightmaps, lightsurf, lightmap, batched_style);
+        }
+        rs.clearPushedRays();
+    };
 
-                    const qvec3f &pos = vpl.points[c];
-                    qvec3f dir = lightsurf_pos - pos;
-                    float dist = std::max(0.01f, qv::length(dir));
-                    bool use_normal = true;
+    auto process_vpl = [&](const lightsurf_t *surf_ptr, const surfacelight_t &vpl,
+                           const surfacelight_t::per_style_t &vpl_setting, const aabb3f &pb, float max_cull_dist,
+                           float point_max_dist) {
+        // Fast squared-distance reject before PVS / exact sphere cull
+        if (std::isfinite(max_cull_dist)) {
+            const float thresh = max_cull_dist - lightsurf->extents.radius;
+            if (thresh <= 0.0f) {
+                return;
+            }
+            const qvec3f d = qvec3f(lightsurf->extents.origin) - vpl.pos;
+            if (qv::length2(d) >= thresh * thresh) {
+                return;
+            }
+        }
 
-                    if (lightsurf->twosided) {
-                        use_normal = false;
-                        dir /= dist;
-                    } else if (dist == 0.0f) {
-                        dir = lightsurf_normal;
-                        use_normal = false;
-                    } else {
-                        dir /= dist;
-                    }
+        const bool has_pt_dist = std::isfinite(point_max_dist);
+        const float point_max_dist_sq = has_pt_dist ? (point_max_dist * point_max_dist) : FLT_MAX;
 
-                    const qvec3f indirect = GetSurfaceLighting(cfg, vpl, vpl_setting, dir, dist, lightsurf_normal,
-                        use_normal, standard_scale, sky_scale, hotspot_clamp);
-                    if (!qv::gate(indirect, surflight_gate)) { // Each point contributes very little to the final result
-                        rs.pushRay(i, pos, dir, dist, &indirect);
-                    }
+        if (use_vis_cull && SurfaceLight_VisCull(lightsurf, surf_ptr)) {
+            return;
+        }
+
+        // Exact conservative half-space plane culling for directional VPLs
+        const bool omni = vpl_setting.omnidirectional;
+        float eps_thresh = 0.0f;
+        float max_s_along_vn = 0.0f;
+        if (!omni) {
+            const qvec3f pb_center = (pb.mins() + pb.maxs()) * 0.5f;
+            const float pb_half_diag = qv::length(pb.maxs() - pb.mins()) * 0.5f;
+            const float max_dist = std::max(0.01f, qv::length(sb_center - pb_center) + sb_half_diag + pb_half_diag);
+            eps_thresh = -LIGHT_ANGLE_EPSILON * max_dist - 1e-4f;
+
+            // Check if all samples on lightsurf are strictly behind the VPL's emitting plane (dp1 < -eps)
+            max_s_along_vn = AabbSupportMax(sb, vpl.surfnormal);
+            const float min_p = AabbSupportMin(pb, vpl.surfnormal);
+            if (max_s_along_vn - min_p < eps_thresh) {
+                return;
+            }
+
+            // Check if all VPL points are strictly behind lightsurf's receiving plane (dp2 < -eps)
+            if (check_surf_plane) {
+                const float max_p_sn = AabbSupportMax(pb, sn);
+                if (max_p_sn - min_s_along_sn < eps_thresh) {
+                    return;
                 }
+            }
+        }
 
-                if (!rs.numPushedRays())
+        if (SurfaceLight_SphereCull(&vpl, lightsurf, vpl_setting, surflight_gate, hotspot_clamp)) {
+            return;
+        }
+
+        const int style = vpl_setting.style;
+        if (rs.numPushedRays() > 0 && (!batch_small_vpl || style != batched_style)) {
+            flush_batch();
+        }
+        batched_style = style;
+
+        const bool rescale = vpl_setting.rescale;
+        const float scale_atten = scaledist * vpl_setting.atten;
+        const float base_scale = (omni ? sky_scale : standard_scale);
+        const qvec3f color_intensity = vpl_setting.color * (vpl_setting.intensity * base_scale);
+        const qvec3f &vpl_norm = vpl.surfnormal;
+
+        for (size_t c = 0; c < vpl.points.size(); c++) {
+            const qvec3f &pos = vpl.points[c];
+
+            if (has_pt_dist && AabbMinDistSq(sb, pos) >= point_max_dist_sq) {
+                continue;
+            }
+            if (!omni) {
+                if (max_s_along_vn - qv::dot(pos, vpl_norm) < eps_thresh) {
                     continue;
+                }
+                if (check_surf_plane && (qv::dot(pos, sn) - min_s_along_sn) < eps_thresh) {
+                    continue;
+                }
+            }
 
-#if 0
-                total_surflight_rays += rs.numPushedRays();
-#endif
-                rs.tracePushedRaysOcclusion(lightsurf->modelinfo, CHANNEL_MASK_DEFAULT);
+            for (size_t k = 0; k < cs_count; k++) {
+                const compact_sample_t &sample = cs_ptr[k];
 
-                const int lightmapstyle = vpl_setting.style;
-                lightmap_t *lightmap = Lightmap_ForStyle(lightmaps, lightmapstyle, lightsurf);
+                qvec3f dir = sample.point - pos;
+                const float raw_len_sq = qv::length2(dir);
+                if (raw_len_sq >= point_max_dist_sq) {
+                    continue;
+                }
+                const float dist = std::max(0.01f, std::sqrt(raw_len_sq));
+                dir /= dist;
 
-                bool hit = false;
-                const int numrays = rs.numPushedRays();
-                for (int j = 0; j < numrays; j++) {
-                    if (rs.getPushedRayOccluded(j))
+                float dotProductFactor;
+                const float dp2_raw = use_normal ? -qv::dot(dir, sample.normal) : 1.0f;
+
+                if (!omni) {
+                    float dp1 = qv::dot(vpl_norm, dir);
+                    if (dp1 < -LIGHT_ANGLE_EPSILON || dp2_raw < -LIGHT_ANGLE_EPSILON)
                         continue;
 
-                    const ray_io &ray = rs.getRay(j);
-                    const int i = ray.index;
-                    qvec3f indirect = rs.getPushedRayColor(j);
-
-                    // Q_assert(!std::isnan(indirect[0]));
-
-                    // Use dirt scaling on the surface lighting.
-                    const float dirtscale =
-                        Dirt_GetScaleFactor(cfg, lightsurf->samples[i].occlusion, nullptr, 0.0, lightsurf);
-                    indirect *= dirtscale;
-
-                    lightsample_t &sample = lightmap->samples[i];
-                    sample.color += indirect;
-                    lightmap->bounce_color += indirect;
-
-                    hit = true;
-#if 0
-                    ++total_surflight_ray_hits;
-#endif
+                    float dp2 = dp2_raw;
+                    if (rescale) {
+                        dp1 = 0.5f + dp1 * 0.5f;
+                        dp2 = 0.5f + dp2 * 0.5f;
+                    }
+                    dotProductFactor = dp1 * dp2;
+                } else {
+                    dotProductFactor = dp2_raw * 0.5f;
                 }
 
-                // If surface light contributed anything, save.
-                if (hit)
-                    Lightmap_Save(bsp, lightmaps, lightsurf, lightmap, lightmapstyle);
+                if (dotProductFactor <= 0.0f) {
+                    continue;
+                }
+
+                const float eval_dist = omni ? (dist + skydist) : dist;
+                const float d_clamped = std::max(scale_atten * eval_dist, hotspot_clamp);
+                const float inv_d2 = dotProductFactor / (d_clamped * d_clamped);
+                const qvec3f indirect = color_intensity * inv_d2;
+
+                if (!qv::gate(indirect, surflight_gate)) {
+                    rs.pushRay(sample.index, pos, dir, dist, &indirect);
+                }
+            }
+
+            if (!batch_small_vpl || rs.numPushedRays() >= 64) {
+                flush_batch();
+            }
+        }
+        // Flush per-VPL unless face is tiny (< 4 samples), preserving Embree packet origin coherence
+        if (cs_count >= 4 && rs.numPushedRays() > 0) {
+            flush_batch();
+        }
+    };
+
+    if (active_vpl_accel.built && active_vpl_accel.bounce_depth == bounce_depth &&
+        active_vpl_accel.standard_scale == standard_scale && active_vpl_accel.sky_scale == sky_scale &&
+        active_vpl_accel.hotspot_clamp == hotspot_clamp) {
+        const aabb3f qbox = active_vpl_accel.query_uses_rays_bounds ? (sb + lightsurf->extents.bounds) : sb;
+        active_vpl_accel.bvh.query_box(qbox, [&](const compact_vpl_t &cv) {
+            if (cv.query_bounds.disjoint(qbox)) {
+                return;
+            }
+            process_vpl(cv.surf, *cv.surf->vpl, *cv.style, cv.points_bounds, cv.max_cull_dist, cv.point_max_dist);
+        });
+        for (const compact_vpl_t &cv : active_vpl_accel.unbounded) {
+            process_vpl(cv.surf, *cv.surf->vpl, *cv.style, cv.points_bounds, cv.max_cull_dist, cv.point_max_dist);
+        }
+    } else {
+        for (const auto &surf_ptr : EmissiveLightSurfaces()) {
+            const auto &vpl = *surf_ptr->vpl;
+            aabb3f pb;
+            for (const qvec3f &pt : vpl.points) {
+                pb += pt;
+            }
+            for (const auto &vpl_setting : vpl.styles) {
+                if (vpl_setting.bounce_level != bounce_depth)
+                    continue;
+                process_vpl(surf_ptr, vpl, vpl_setting, pb, std::numeric_limits<float>::infinity(),
+                    std::numeric_limits<float>::infinity());
             }
         }
     }
+
+    flush_batch();
 }
 
 static void // mxd
@@ -2109,7 +3067,7 @@ LightPoint_SurfaceLight(const mbsp_t *bsp, const std::vector<uint8_t> *pvs, rays
     for (const auto &surf : EmissiveLightSurfaces()) {
         const surfacelight_t &vpl = *surf->vpl;
 
-        if (SurfaceLight_VisCull(bsp, pvs, surf)) {
+        if (SurfaceLight_VisCull(pvs, surf)) {
             continue;
         }
 
@@ -2329,67 +3287,152 @@ static void LightFace_CalculateDirt(lightsurf_t *lightsurf)
 
     Q_assert(dirt_in_use);
 
-    // batch implementation:
+    const size_t num_samples = lightsurf->samples.size();
 
+    if (lightsurf->nodirt) {
+        for (size_t i = 0; i < num_samples; i++) {
+            lightsurf->samples[i].occlusion = 0.0f;
+            lightsurf->samples[i].dirtscale_default = 1.0f;
+        }
+        return;
+    }
+
+    size_t unoccluded_count = 0;
+    qvec3f first_normal{};
+    bool uniform_normal = true;
+    for (size_t i = 0; i < num_samples; i++) {
+        lightsurf->samples[i].occlusion = 0.0f;
+        lightsurf->samples[i].dirtscale_default = 1.0f;
+        if (!lightsurf->samples[i].occluded) {
+            if (unoccluded_count == 0) {
+                first_normal = lightsurf->samples[i].normal;
+            } else if (uniform_normal && lightsurf->samples[i].normal != first_normal) {
+                uniform_normal = false;
+            }
+            unoccluded_count++;
+        }
+    }
+
+    if (unoccluded_count == 0) {
+        const float occ_dirt = Dirt_GetScaleFactor(cfg, 1.0f, nullptr, 0.0f, lightsurf);
+        for (size_t i = 0; i < num_samples; i++) {
+            lightsurf->samples[i].occlusion = 1.0f;
+            lightsurf->samples[i].dirtscale_default = occ_dirt;
+        }
+        return;
+    }
+
+    const float dirtdepth = cfg.dirtdepth.value();
+    const bool random_mode = (cfg.dirtmode.value() == 1);
+
+    qvec3f uniform_up{}, uniform_rt{};
     thread_local static std::vector<qvec3f> myUps, myRts;
 
-    myUps.resize(lightsurf->samples.size());
-    myRts.resize(lightsurf->samples.size());
-
-    // init
-    for (int i = 0; i < lightsurf->samples.size(); i++) {
-        lightsurf->samples[i].occlusion = 0;
-    }
-
-    // this stuff is just per-point
-    for (int i = 0; i < lightsurf->samples.size(); i++) {
-        const auto [tangent, bitangent] = qv::MakeTangentAndBitangentUnnormalized(lightsurf->samples[i].normal);
-
-        myUps[i] = qv::normalize(tangent);
-        myRts[i] = qv::normalize(bitangent);
-    }
-
-    for (int j = 0; j < numDirtVectors; j++) {
-        raystream_intersection_t &rs = intersection_stream;
-        rs.clearPushedRays();
-
-        // fill in input buffers
-
-        for (int i = 0; i < lightsurf->samples.size(); i++) {
-            const auto &sample = lightsurf->samples[i];
-
-            if (sample.occluded)
+    if (uniform_normal) {
+        const auto [tangent, bitangent] = qv::MakeTangentAndBitangentUnnormalized(first_normal);
+        uniform_up = qv::normalize(tangent);
+        uniform_rt = qv::normalize(bitangent);
+    } else {
+        myUps.resize(num_samples);
+        myRts.resize(num_samples);
+        for (size_t i = 0; i < num_samples; i++) {
+            if (lightsurf->samples[i].occluded)
                 continue;
-
-            qvec3f dirtvec = GetDirtVector(cfg, j);
-            qvec3f dir = TransformToTangentSpace(sample.normal, myUps[i], myRts[i], dirtvec);
-
-            rs.pushRay(i, sample.point, dir, cfg.dirtdepth.value());
+            const auto [tangent, bitangent] = qv::MakeTangentAndBitangentUnnormalized(lightsurf->samples[i].normal);
+            myUps[i] = qv::normalize(tangent);
+            myRts[i] = qv::normalize(bitangent);
         }
+    }
 
-        // trace the batch. need closest hit for dirt, so intersection.
-        //
-        // use the model's own channel mask as the shadow mask, e.g. so a model in channel 2's AO rays will only hit
-        // other things in channel 2
-        rs.tracePushedRaysIntersection(lightsurf->modelinfo, lightsurf->object_channel_mask);
+    raystream_intersection_t &rs = intersection_stream;
 
-        // accumulate hitdists
-        for (int k = 0; k < rs.numPushedRays(); k++) {
+    auto accumulate_results = [&]() {
+        const size_t n = rs.numPushedRays();
+        for (size_t k = 0; k < n; k++) {
             const ray_io &ray = rs.getRay(k);
             const int i = ray.index;
             if (rs.getPushedRayHitType(k) == hittype_t::SOLID) {
                 const float dist = rs.getPushedRayHitDist(k);
-                lightsurf->samples[i].occlusion += std::min(cfg.dirtdepth.value(), dist);
+                lightsurf->samples[i].occlusion += std::min(dirtdepth, dist);
             } else {
-                lightsurf->samples[i].occlusion += cfg.dirtdepth.value();
+                lightsurf->samples[i].occlusion += dirtdepth;
             }
+        }
+    };
+
+    if (unoccluded_count < 8) {
+        // Batch dirt vectors for small faces so they fill 8-wide Embree SIMD packets
+        rs.clearPushedRays();
+        for (int j = 0; j < numDirtVectors; j++) {
+            if (uniform_normal && !random_mode) {
+                const qvec3f dir = TransformToTangentSpace(first_normal, uniform_up, uniform_rt, dirtVectors[j]);
+                for (size_t i = 0; i < num_samples; i++) {
+                    const auto &sample = lightsurf->samples[i];
+                    if (sample.occluded)
+                        continue;
+                    rs.pushRay(static_cast<int>(i), sample.point, dir, dirtdepth);
+                }
+            } else {
+                for (size_t i = 0; i < num_samples; i++) {
+                    const auto &sample = lightsurf->samples[i];
+                    if (sample.occluded)
+                        continue;
+                    const qvec3f dirtvec = GetDirtVector(cfg, j);
+                    const qvec3f dir = uniform_normal
+                                           ? TransformToTangentSpace(first_normal, uniform_up, uniform_rt, dirtvec)
+                                           : TransformToTangentSpace(sample.normal, myUps[i], myRts[i], dirtvec);
+                    rs.pushRay(static_cast<int>(i), sample.point, dir, dirtdepth);
+                }
+            }
+            if (rs.numPushedRays() >= 64) {
+                rs.tracePushedRaysIntersection(lightsurf->modelinfo, lightsurf->object_channel_mask);
+                accumulate_results();
+                rs.clearPushedRays();
+            }
+        }
+        if (rs.numPushedRays() > 0) {
+            rs.tracePushedRaysIntersection(lightsurf->modelinfo, lightsurf->object_channel_mask);
+            accumulate_results();
+        }
+    } else {
+        // Larger faces already fill 8-wide packets with 100% parallel rays per dirt vector
+        for (int j = 0; j < numDirtVectors; j++) {
+            rs.clearPushedRays();
+            if (uniform_normal && !random_mode) {
+                const qvec3f dir = TransformToTangentSpace(first_normal, uniform_up, uniform_rt, dirtVectors[j]);
+                for (size_t i = 0; i < num_samples; i++) {
+                    const auto &sample = lightsurf->samples[i];
+                    if (sample.occluded)
+                        continue;
+                    rs.pushRay(static_cast<int>(i), sample.point, dir, dirtdepth);
+                }
+            } else {
+                for (size_t i = 0; i < num_samples; i++) {
+                    const auto &sample = lightsurf->samples[i];
+                    if (sample.occluded)
+                        continue;
+                    const qvec3f dirtvec = GetDirtVector(cfg, j);
+                    const qvec3f dir = uniform_normal
+                                           ? TransformToTangentSpace(first_normal, uniform_up, uniform_rt, dirtvec)
+                                           : TransformToTangentSpace(sample.normal, myUps[i], myRts[i], dirtvec);
+                    rs.pushRay(static_cast<int>(i), sample.point, dir, dirtdepth);
+                }
+            }
+            rs.tracePushedRaysIntersection(lightsurf->modelinfo, lightsurf->object_channel_mask);
+            accumulate_results();
         }
     }
 
     // process the results.
-    for (int i = 0; i < lightsurf->samples.size(); i++) {
-        float avgHitdist = lightsurf->samples[i].occlusion / (float)numDirtVectors;
-        lightsurf->samples[i].occlusion = 1.0f - (avgHitdist / cfg.dirtdepth.value());
+    const float inv_count_depth = 1.0f / (static_cast<float>(numDirtVectors) * dirtdepth);
+    for (size_t i = 0; i < num_samples; i++) {
+        if (lightsurf->samples[i].occluded) {
+            lightsurf->samples[i].occlusion = 1.0f;
+        } else {
+            lightsurf->samples[i].occlusion = 1.0f - (lightsurf->samples[i].occlusion * inv_count_depth);
+        }
+        lightsurf->samples[i].dirtscale_default =
+            Dirt_GetScaleFactor(cfg, lightsurf->samples[i].occlusion, nullptr, 0.0f, lightsurf);
     }
 }
 
@@ -2556,6 +3599,56 @@ lightsurf_t CreateLightmapSurface(const mbsp_t *bsp, const mface_t *face, const 
     return Lightsurf_Init(modelinfo, cfg, face, bsp, facesup, facesup_decoupled);
 }
 
+static void LightFace_EntityList(const mbsp_t *bsp, const entity_light_accel_t &accel,
+    const std::vector<const light_t *> &fallback_lights, lightsurf_t *lightsurf, lightmapdict_t *lightmaps)
+{
+    if (lightsurf->unoccluded_count == 0) {
+        return;
+    }
+
+    raystream_occlusion_t &rs = occlusion_stream;
+    rs.clearPushedRays();
+    int batched_style = INVALID_LIGHTSTYLE;
+    int batched_shadowmask = CHANNEL_MASK_DEFAULT;
+
+    if (!accel.built) {
+        for (const light_t *entity : fallback_lights) {
+            LightFace_EntityPush(bsp, entity, lightsurf, lightmaps, rs, batched_style, batched_shadowmask, false);
+        }
+        LightFace_FlushEntityBatch(bsp, lightsurf, lightmaps, rs, batched_style, batched_shadowmask);
+        return;
+    }
+
+    const bool use_vis_cull = (light_options.visapprox.value() == visapprox_t::VIS);
+    const bool check_plane = (!lightsurf->curved && !lightsurf->twosided);
+    const qplane3f &plane = lightsurf->plane;
+    const int32_t obj_mask = lightsurf->object_channel_mask;
+
+    if (!accel.bvh.empty()) {
+        accel.bvh.query_box(lightsurf->sample_bounds, [&](const compact_entity_light_t &cl) {
+            if (!(cl.light_channel_mask & obj_mask)) {
+                return;
+            }
+            if (use_vis_cull && cl.default_channels && VisCullBit(lightsurf, cl.vis_bit)) {
+                return;
+            }
+            if (check_plane && !cl.bleed && plane.distance_to(cl.origin) < 0.0f) {
+                return;
+            }
+            if (cl.query_bounds.disjoint(lightsurf->sample_bounds)) {
+                return;
+            }
+            LightFace_EntityPush(bsp, cl.entity, lightsurf, lightmaps, rs, batched_style, batched_shadowmask, true);
+        });
+    }
+
+    for (const light_t *entity : accel.unbounded) {
+        LightFace_EntityPush(bsp, entity, lightsurf, lightmaps, rs, batched_style, batched_shadowmask, false);
+    }
+
+    LightFace_FlushEntityBatch(bsp, lightsurf, lightmaps, rs, batched_style, batched_shadowmask);
+}
+
 /*
  * ============
  * LightFace
@@ -2564,7 +3657,7 @@ lightsurf_t CreateLightmapSurface(const mbsp_t *bsp, const mface_t *face, const 
 void DirectLightFace(const mbsp_t *bsp, lightsurf_t &lightsurf, const settings::worldspawn_keys &cfg)
 {
     auto face = lightsurf.face;
-    const modelinfo_t *modelinfo = ModelInfoForFace(bsp, Face_GetNum(bsp, face));
+    const modelinfo_t *modelinfo = lightsurf.modelinfo;
 
     lightmapdict_t *lightmaps = &lightsurf.lightmapsByStyle;
 
@@ -2578,7 +3671,7 @@ void DirectLightFace(const mbsp_t *bsp, lightsurf_t &lightsurf, const settings::
      * clamp any values that may have gone negative.
      */
 
-    if (light_options.debugmode == debugmodes::none) {
+    if (light_options.debugmode == debugmodes::none && lightsurf.unoccluded_count > 0) {
 #if 0
         total_samplepoints += lightsurf.samples.size();
 #endif
@@ -2587,25 +3680,20 @@ void DirectLightFace(const mbsp_t *bsp, lightsurf_t &lightsurf, const settings::
 
         /* positive lights */
         if (!(modelinfo->lightignore.value() || extended_flags.light_ignore)) {
-            for (const auto &entity : GetLights()) {
-                if (entity->getFormula() == LF_LOCALMIN)
-                    continue;
-                if (entity->nostaticlight.value())
-                    continue;
-                if (entity->light.value() > 0)
-                    LightFace_Entity(bsp, entity.get(), &lightsurf, lightmaps);
-            }
-            for (const sun_t &sun : GetSuns())
-                if (sun.sunlight > 0)
-                    LightFace_Sky(bsp, &sun, &lightsurf, lightmaps);
+            LightFace_EntityList(bsp, pos_light_accel, GetPositiveLights(), &lightsurf, lightmaps);
+            LightFace_SkyList(bsp, GetPositiveSuns(), &lightsurf, lightmaps);
 
             // mxd. Add surface lights...
             // FIXME: negative surface lights
-            LightFace_SurfaceLight(bsp, &lightsurf, lightmaps, std::nullopt, cfg.surflightscale.value(),
-                cfg.surflightskyscale.value(), 16.0f);
+            if (!EmissiveLightSurfaces().empty()) {
+                LightFace_SurfaceLight(bsp, &lightsurf, lightmaps, std::nullopt, cfg.surflightscale.value(),
+                    cfg.surflightskyscale.value(), 16.0f);
+            }
         }
 
-        LightFace_LocalMin(bsp, face, &lightsurf, lightmaps);
+        if (!GetLocalMinLights().empty()) {
+            LightFace_LocalMin(bsp, face, &lightsurf, lightmaps);
+        }
     }
 
     /* replace lightmaps with AO for debugging */
@@ -2631,7 +3719,7 @@ void IndirectLightFace(
     const mbsp_t *bsp, lightsurf_t &lightsurf, const settings::worldspawn_keys &cfg, size_t bounce_depth)
 {
     auto face = lightsurf.face;
-    const modelinfo_t *modelinfo = ModelInfoForFace(bsp, Face_GetNum(bsp, face));
+    const modelinfo_t *modelinfo = lightsurf.modelinfo;
     lightmapdict_t *lightmaps = &lightsurf.lightmapsByStyle;
 
     if (light_options.debugmode == debugmodes::none) {
@@ -2656,7 +3744,7 @@ void IndirectLightFace(
 void PostProcessLightFace(const mbsp_t *bsp, lightsurf_t &lightsurf, const settings::worldspawn_keys &cfg)
 {
     auto face = lightsurf.face;
-    const modelinfo_t *modelinfo = ModelInfoForFace(bsp, Face_GetNum(bsp, face));
+    const modelinfo_t *modelinfo = lightsurf.modelinfo;
 
     lightmapdict_t *lightmaps = &lightsurf.lightmapsByStyle;
 
@@ -2703,18 +3791,9 @@ void PostProcessLightFace(const mbsp_t *bsp, lightsurf_t &lightsurf, const setti
         }
 
         /* negative lights */
-        if (!(modelinfo->lightignore.value() || extended_flags.light_ignore)) {
-            for (const auto &entity : GetLights()) {
-                if (entity->getFormula() == LF_LOCALMIN)
-                    continue;
-                if (entity->nostaticlight.value())
-                    continue;
-                if (entity->light.value() < 0)
-                    LightFace_Entity(bsp, entity.get(), &lightsurf, lightmaps);
-            }
-            for (const sun_t &sun : GetSuns())
-                if (sun.sunlight < 0)
-                    LightFace_Sky(bsp, &sun, &lightsurf, lightmaps);
+        if (!(modelinfo->lightignore.value() || extended_flags.light_ignore) && lightsurf.unoccluded_count > 0) {
+            LightFace_EntityList(bsp, neg_light_accel, GetNegativeLights(), &lightsurf, lightmaps);
+            LightFace_SkyList(bsp, GetNegativeSuns(), &lightsurf, lightmaps);
         }
     }
 
@@ -2887,18 +3966,13 @@ lightgrid_samples_t CalcLightgridAtPoint(const mbsp_t *bsp, const qvec3f &world_
      */
 
     /* positive lights */
-    for (const auto &entity : GetLights()) {
-        if (entity->getFormula() == LF_LOCALMIN)
-            continue;
-        if (entity->nostaticlight.value())
-            continue;
-        if (entity->light.value() > 0)
-            LightPoint_Entity(bsp, rs, entity.get(), world_point, result);
+    for (const light_t *entity : GetPositiveLights()) {
+        LightPoint_Entity(bsp, rs, entity, world_point, result);
     }
 
-    for (const sun_t &sun : GetSuns())
-        if (sun.sunlight > 0)
-            LightPoint_Sky(bsp, rsi, &sun, world_point, result);
+    for (const sun_t *sun : GetPositiveSuns()) {
+        LightPoint_Sky(bsp, rsi, sun, world_point, result);
+    }
 
     // mxd. Add surface lights...
     // FIXME: negative surface lights
@@ -2918,17 +3992,12 @@ lightgrid_samples_t CalcLightgridAtPoint(const mbsp_t *bsp, const qvec3f &world_
 #endif
 
     /* negative lights */
-    for (const auto &entity : GetLights()) {
-        if (entity->getFormula() == LF_LOCALMIN)
-            continue;
-        if (entity->nostaticlight.value())
-            continue;
-        if (entity->light.value() < 0)
-            LightPoint_Entity(bsp, rs, entity.get(), world_point, result);
+    for (const light_t *entity : GetNegativeLights()) {
+        LightPoint_Entity(bsp, rs, entity, world_point, result);
     }
-    for (const sun_t &sun : GetSuns())
-        if (sun.sunlight < 0)
-            LightPoint_Sky(bsp, rsi, &sun, world_point, result);
+    for (const sun_t *sun : GetNegativeSuns()) {
+        LightPoint_Sky(bsp, rsi, sun, world_point, result);
+    }
 
     // from IndirectLightFace
 
@@ -2944,6 +4013,13 @@ lightgrid_samples_t CalcLightgridAtPoint(const mbsp_t *bsp, const qvec3f &world_
 
 void ResetLtFace()
 {
+    {
+        std::lock_guard<std::mutex> lock(automin_cache_mutex);
+        automin_cache.clear();
+    }
+    pos_light_accel.clear();
+    neg_light_accel.clear();
+    active_vpl_accel.clear();
 #if 0
     total_light_rays = 0;
     total_light_ray_hits = 0;

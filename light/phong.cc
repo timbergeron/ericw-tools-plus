@@ -44,9 +44,7 @@ face_cache_t::face_cache_t(const mbsp_t *bsp, const mface_t *face, const std::ve
     : m_points(Face_Points(bsp, face)),
       m_normals(normals),
       m_plane(Face_Plane(bsp, face).vec4()),
-      m_edgePlanes(MakeInwardFacingEdgePlanes(m_points)),
-      m_pointsShrunkBy1Unit(ShrinkPoly(m_points, 1.0f)),
-      m_neighbours(NeighbouringFaces_new(bsp, face))
+      m_edgePlanes(MakeInwardFacingEdgePlanes(m_points))
 {
 }
 
@@ -178,7 +176,7 @@ static float AngleBetweenPoints(const qvec3f &p1, const qvec3f &p2, const qvec3f
 }
 
 static bool s_builtPhongCaches;
-static std::unordered_map<const mface_t *, std::vector<face_normal_t>> vertex_normals;
+static std::vector<std::vector<face_normal_t>> vertex_normals;
 static std::map<const mface_t *, std::set<const mface_t *>> smoothFaces;
 static std::map<int, std::vector<const mface_t *>> vertsToFaces;
 static std::map<int, std::vector<const mface_t *>> planesToFaces;
@@ -277,13 +275,12 @@ const face_normal_t &GetSurfaceVertexNormal(const mbsp_t *bsp, const mface_t *f,
     Q_assert(s_builtPhongCaches);
 
     // handle degenerate faces
-    const auto it = vertex_normals.find(f);
-    if (it == vertex_normals.end()) {
+    const size_t fnum = static_cast<size_t>(f - bsp->dfaces.data());
+    if (fnum >= vertex_normals.size() || vertex_normals[fnum].empty()) {
         static const face_normal_t empty{};
         return empty;
     }
-    const auto &face_normals_vec = it->second;
-    return face_normals_vec.at(vertindex);
+    return vertex_normals[fnum].at(vertindex);
 }
 
 const mface_t *Face_EdgeIndexSmoothed(const mbsp_t *bsp, const mface_t *f, const int edgeindex)
@@ -370,7 +367,9 @@ static edgeToFaceMap_t MakeEdgeToFaceMap(const mbsp_t *bsp)
 static std::vector<face_normal_t> Face_VertexNormals(const mbsp_t *bsp, const mface_t *face)
 {
     std::vector<face_normal_t> normals(face->numedges);
-    tbb::parallel_for(0, face->numedges, [&](size_t i) { normals[i] = GetSurfaceVertexNormal(bsp, face, i); });
+    for (int i = 0; i < face->numedges; ++i) {
+        normals[i] = GetSurfaceVertexNormal(bsp, face, i);
+    }
     return normals;
 }
 
@@ -542,9 +541,10 @@ void CalculateVertexNormals(const mbsp_t *bsp)
     logging::print(logging::flag::VERBOSE, "        {} faces for smoothing\n", smoothFaces.size());
 
     // finally do the smoothing for each face
-    std::mutex normalsMutex;
+    vertex_normals.assign(bsp->dfaces.size(), {});
 
-    logging::parallel_for_each(bsp->dfaces, [bsp, &normalsMutex](const mface_t &f) {
+    logging::parallel_for(static_cast<size_t>(0), bsp->dfaces.size(), [bsp](size_t face_idx) {
+        const mface_t &f = bsp->dfaces[face_idx];
         if (f.numedges < 3) {
             logging::funcprint("face {} is degenerate with {} edges\n", Face_GetNum(bsp, &f), f.numedges);
             for (int j = 0; j < f.numedges; j++) {
@@ -654,13 +654,13 @@ void CalculateVertexNormals(const mbsp_t *bsp)
         }
 
         // now, record all of the smoothed normals that are actually part of `f`
+        auto &out_normals = vertex_normals[face_idx];
+        out_normals.reserve(f.numedges);
         for (int j = 0; j < f.numedges; j++) {
             int v = Face_VertexAtIndex(bsp, &f, j);
             Q_assert(smoothedNormals.find(v) != smoothedNormals.end());
 
-            normalsMutex.lock();
-            vertex_normals[&f].push_back(smoothedNormals[v]);
-            normalsMutex.unlock();
+            out_normals.push_back(smoothedNormals[v]);
         }
     });
 

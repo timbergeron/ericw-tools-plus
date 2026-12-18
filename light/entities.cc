@@ -35,7 +35,12 @@
 #include <common/parallel.hh>
 
 static std::vector<std::unique_ptr<light_t>> all_lights;
+static std::vector<const light_t *> positive_lights;
+static std::vector<const light_t *> negative_lights;
+static std::vector<const light_t *> localmin_lights;
 static std::vector<sun_t> all_suns;
+static std::vector<const sun_t *> positive_suns;
+static std::vector<const sun_t *> negative_suns;
 static std::vector<entdict_t> entdicts;
 static std::vector<entdict_t> radlights;
 static std::vector<std::pair<std::string, int>> lightstyleForTargetname;
@@ -50,7 +55,12 @@ static std::map<std::string, light_t *> lights_by_switchableshadow_target;
 void ResetLightEntities()
 {
     all_lights.clear();
+    positive_lights.clear();
+    negative_lights.clear();
+    localmin_lights.clear();
     all_suns.clear();
+    positive_suns.clear();
+    negative_suns.clear();
     entdicts.clear();
     radlights.clear();
 
@@ -67,6 +77,21 @@ std::vector<std::unique_ptr<light_t>> &GetLights()
     return all_lights;
 }
 
+const std::vector<const light_t *> &GetPositiveLights()
+{
+    return positive_lights;
+}
+
+const std::vector<const light_t *> &GetNegativeLights()
+{
+    return negative_lights;
+}
+
+const std::vector<const light_t *> &GetLocalMinLights()
+{
+    return localmin_lights;
+}
+
 const std::vector<entdict_t> &GetEntdicts()
 {
     return entdicts;
@@ -75,6 +100,16 @@ const std::vector<entdict_t> &GetEntdicts()
 std::vector<sun_t> &GetSuns()
 {
     return all_suns;
+}
+
+const std::vector<const sun_t *> &GetPositiveSuns()
+{
+    return positive_suns;
+}
+
+const std::vector<const sun_t *> &GetNegativeSuns()
+{
+    return negative_suns;
 }
 
 std::vector<entdict_t> &GetRadLights()
@@ -412,6 +447,7 @@ static void AddSun(const settings::worldspawn_keys &cfg, const qvec3f &sunvec, f
     // add to list
     sun_t &sun = all_suns.emplace_back();
     sun.sunvec = qv::normalize(sunvec) * -16384;
+    sun.sunvec_normalized = qv::normalize(sun.sunvec);
     sun.sunlight = light;
     sun.sunlight_color = color;
     sun.anglescale = sun_anglescale;
@@ -1132,6 +1168,7 @@ static void SetupLightLeafnums(const mbsp_t *bsp)
 {
     for (auto &entity : all_lights) {
         entity->leaf = Light_PointInLeaf(bsp, entity->origin.value());
+        entity->vis_bit = LeafVisBit(bsp, entity->leaf);
     }
 }
 
@@ -1240,6 +1277,35 @@ void SetupLights(const settings::worldspawn_keys &cfg, const mbsp_t *bsp)
         EstimateLightVisibility();
     } else if (light_options.visapprox.value() == visapprox_t::VIS) {
         SetupLightLeafnums(bsp);
+    }
+
+    // Pre-categorize lights and suns and cache channel-mask checks
+    positive_lights.clear();
+    negative_lights.clear();
+    localmin_lights.clear();
+    for (auto &entity : all_lights) {
+        entity->default_channels = (entity->light_channel_mask.value() == CHANNEL_MASK_DEFAULT &&
+                                    entity->shadow_channel_mask.value() == CHANNEL_MASK_DEFAULT);
+        if (entity->nostaticlight.value()) {
+            continue;
+        }
+        if (entity->getFormula() == LF_LOCALMIN) {
+            localmin_lights.push_back(entity.get());
+        } else if (entity->light.value() > 0) {
+            positive_lights.push_back(entity.get());
+        } else if (entity->light.value() < 0) {
+            negative_lights.push_back(entity.get());
+        }
+    }
+
+    positive_suns.clear();
+    negative_suns.clear();
+    for (const sun_t &sun : all_suns) {
+        if (sun.sunlight > 0) {
+            positive_suns.push_back(&sun);
+        } else if (sun.sunlight < 0) {
+            negative_suns.push_back(&sun);
+        }
     }
 
     logging::print("Final count: {} lights, {} suns in use.\n", all_lights.size(), all_suns.size());
