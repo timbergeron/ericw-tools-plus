@@ -92,6 +92,24 @@ struct alignas(16) gpu_vpl_dispatch_params_t
 };
 static_assert(sizeof(gpu_vpl_dispatch_params_t) == 16);
 
+struct alignas(16) gpu_dirt_native_params_t
+{
+    uint32_t sample_count;
+    uint32_t num_vecs;
+    float dirtdepth;
+    float inv_count_depth;
+};
+static_assert(sizeof(gpu_dirt_native_params_t) == 16);
+
+struct alignas(16) gpu_direct_dispatch_params_t
+{
+    uint32_t task_count;
+    uint32_t dyn_capacity;
+    float gate;
+    float max_sky_dist;
+};
+static_assert(sizeof(gpu_direct_dispatch_params_t) == 16);
+
 static NSString *const kMetalRaytraceSource = @R"(
 #include <metal_stdlib>
 #include <metal_raytracing>
@@ -718,6 +736,1028 @@ kernel void trace_vpl_filtered(
 
     out_colors[task.out_base + lane] = float4(accum, any_hit ? 1.0f : 0.0f);
 }
+
+// ============================================================================
+// GPU-Native Dirt (Ambient Occlusion) Kernels
+// ============================================================================
+
+struct DirtSample {
+    float4 pos_mid;  // xyz = point, w = as_type<float>(self_model_idx)
+    float4 norm_pad; // xyz = normal
+};
+
+struct DirtNativeParams {
+    uint sample_count;
+    uint num_vecs;
+    float dirtdepth;
+    float inv_count_depth;
+};
+
+inline void make_dirt_basis(float3 n, thread float3 &up, thread float3 &rt)
+{
+    float3 an = fabs(n);
+    int axis = (an.x >= an.y && an.x >= an.z) ? 0 : ((an.y >= an.z) ? 1 : 2);
+    float3 vecA = (axis == 0) ? float3(0, 1, 0) : ((axis == 1) ? float3(0, 0, 1) : float3(1, 0, 0));
+    float3 vecB = (axis == 0) ? float3(0, 0, 1) : ((axis == 1) ? float3(1, 0, 0) : float3(0, 1, 0));
+    float3 tangent = cross(n, vecA);
+    float3 bitangent = cross(n, vecB);
+    if (dot(cross(tangent, bitangent), n) < 0.0f) {
+        float3 tmp = tangent;
+        tangent = bitangent;
+        bitangent = tmp;
+    }
+    up = normalize(tangent);
+    rt = normalize(bitangent);
+}
+
+kernel void trace_dirt_native_opaque(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    device const DirtSample *samples [[buffer(1)]],
+    device const float4 *dirt_vecs [[buffer(2)]],
+    device float *out_occ [[buffer(3)]],
+    constant DirtNativeParams &dp [[buffer(4)]],
+    constant SceneParams &sp [[buffer(5)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= dp.sample_count) return;
+    DirtSample s = samples[gid];
+    float3 orig = s.pos_mid.xyz;
+    float3 n = s.norm_pad.xyz;
+    float3 up, rt;
+    make_dirt_basis(n, up, rt);
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(false);
+
+    float sum = 0.0f;
+    for (uint j = 0u; j < dp.num_vecs; ++j) {
+        float3 dv = dirt_vecs[j].xyz;
+        float3 dir = rt * dv.x + up * dv.y + n * dv.z;
+        ray r;
+        r.origin = orig;
+        r.direction = dir;
+        r.min_distance = 0.0f;
+        r.max_distance = dp.dirtdepth;
+        auto res = it.intersect(r, accel);
+        bool hit_solid = (res.type != intersection_type::none) && (res.geometry_id != sp.sky_geom_id);
+        sum += hit_solid ? min(dp.dirtdepth, res.distance) : dp.dirtdepth;
+    }
+    out_occ[gid] = 1.0f - (sum * dp.inv_count_depth);
+}
+
+kernel void trace_dirt_native_filtered(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    intersection_function_table<triangle_data> ift [[buffer(1)]],
+    device const DirtSample *samples [[buffer(2)]],
+    device const float4 *dirt_vecs [[buffer(3)]],
+    device float *out_occ [[buffer(4)]],
+    constant DirtNativeParams &dp [[buffer(5)]],
+    constant SceneParams &sp [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= dp.sample_count) return;
+    DirtSample s = samples[gid];
+    float3 orig = s.pos_mid.xyz;
+    uint self_mid = as_type<uint>(s.pos_mid.w);
+    float3 n = s.norm_pad.xyz;
+    float3 up, rt;
+    make_dirt_basis(n, up, rt);
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(false);
+
+    float sum = 0.0f;
+    for (uint j = 0u; j < dp.num_vecs; ++j) {
+        float3 dv = dirt_vecs[j].xyz;
+        float3 dir = rt * dv.x + up * dv.y + n * dv.z;
+        ray r;
+        r.origin = orig;
+        r.direction = dir;
+        r.min_distance = 0.0f;
+        r.max_distance = dp.dirtdepth;
+
+        FilterPayload p;
+        p.self_model_idx = self_mid;
+        p.shadowmask = 1;
+        p.dynamic_style = 0;
+        p.glass_rgb_hit = uchar4(0, 0, 0, 0);
+        p.glass_opacity = 0.0f;
+
+        auto res = it.intersect(r, accel, ift, p);
+        bool hit_solid = (res.type != intersection_type::none) && (res.geometry_id != sp.sky_geom_id);
+        sum += hit_solid ? min(dp.dirtdepth, res.distance) : dp.dirtdepth;
+    }
+    out_occ[gid] = 1.0f - (sum * dp.inv_count_depth);
+}
+
+// ============================================================================
+// GPU-Native Direct Lighting (Entity & Sky) + Directional LightGrid Kernels
+// ============================================================================
+
+struct GpuEntityLight {
+    float4 org_val;      // xyz = origin, w = light_val
+    float4 fall_att_ang; // x = falloff, y = scale_atten, z = anglescale, w = inv_spot_range
+    float4 col_sfall;    // xyz = color_scaled, w = spotfalloff
+    float4 spot_sfall2;  // xyz = spotvec, w = spotfalloff2
+    float4 dirt_params;  // x = dirt_scale, y = dirt_gain, z = dirt_on_r, w = dirt_off_r
+    uint formula;
+    uint flags;
+    int style;
+    uint _pad;
+};
+
+struct GpuSun {
+    float4 dir_light;    // xyz = incoming normalized dir, w = sunlight
+    float4 col_ang;      // xyz = sun_color_scaled, w = anglescale
+    uint expected_sky_tex_id;
+    uint flags;
+    int style;
+    uint _pad;
+};
+
+struct DirectSample {
+    float4 pos_meta;     // xyz = point, w = as_type<float>(meta)
+    float4 norm_dirtdef; // xyz = normal, w = dirtscale_default
+    float4 occ_pad;      // x = occlusion
+};
+
+struct DirectOut {
+    float4 col_hit;      // xyz = color, w = hit_flag
+    float4 dir_pad;      // xyz = normalcontrib
+};
+
+struct DynStyleRecord {
+    uint task_idx;
+    uint lane;
+    int dynamic_style;
+    uint _pad0;
+    float4 col_pad;
+    float4 dir_pad;
+};
+
+struct DirectDispatchParams {
+    uint task_count;
+    uint dyn_capacity;
+    float gate;
+    float max_sky_dist;
+};
+
+struct LgOut {
+    float4 c[6];
+    float4 undir_hit;
+};
+
+constant float LF_SCALE_F = 128.0f;
+
+inline bool eval_entity_attenuation(
+    device const GpuEntityLight &L,
+    float3 sp,
+    bool use_normal,
+    float3 sn,
+    bool twosided,
+    bool nodirt,
+    float dirtscale_default,
+    float occlusion,
+    float gate,
+    thread float3 &out_dir,
+    thread float &out_dist,
+    thread float &out_add,
+    thread float3 &out_color)
+{
+    float3 dir = L.org_val.xyz - sp;
+    float dist_sq = dot(dir, dir);
+    float dist;
+    if (dist_sq < 0.01f) {
+        dist = 0.1f;
+        dir = float3(0.0f, 0.0f, 1.0f);
+    } else {
+        float inv_d = rsqrt(dist_sq);
+        dist = dist_sq * inv_d;
+        dir *= inv_d;
+    }
+
+    float angle = 1.0f;
+    if (use_normal) {
+        float a = dot(dir, sn);
+        bool bleed = (L.flags & 2u) != 0u;
+        if ((bleed || twosided) && a < 0.0f) {
+            a = -a;
+        }
+        if (a < 0.0f) {
+            return false;
+        }
+        float ascale = L.fall_att_ang.z;
+        angle = (1.0f - ascale) + (ascale * a);
+    }
+
+    float spotscale = 1.0f;
+    if ((L.flags & 1u) != 0u) {
+        float sfall = dot(L.spot_sfall2.xyz, dir);
+        if (sfall > L.col_sfall.w) {
+            return false;
+        }
+        if (sfall > L.spot_sfall2.w) {
+            spotscale = 1.0f - (sfall - L.spot_sfall2.w) * L.fall_att_ang.w;
+        }
+    }
+
+    float light_val = L.org_val.w;
+    float falloff = L.fall_att_ang.x;
+    uint formula = L.formula;
+    float base_val = 0.0f;
+
+    if (formula == 3u || formula == 4u) {
+        base_val = light_val;
+    } else if (formula == 0u && falloff > 0.0f) {
+        if (falloff > dist) {
+            base_val = light_val * (1.0f - (dist / falloff));
+        } else {
+            return false;
+        }
+    } else {
+        float value = L.fall_att_ang.y * dist;
+        if (formula == 1u) {
+            base_val = light_val / (value * (1.0f / LF_SCALE_F));
+        } else if (formula == 5u) {
+            value += LF_SCALE_F;
+            base_val = light_val / ((value * value) * (1.0f / (LF_SCALE_F * LF_SCALE_F)));
+        } else if (formula == 2u) {
+            base_val = light_val / ((value * value) * (1.0f / (LF_SCALE_F * LF_SCALE_F)));
+        } else if (formula == 0u) {
+            base_val = (light_val > 0.0f) ? max(0.0f, light_val - value) : min(0.0f, light_val + value);
+        } else if (formula == 6u) {
+            float d = max(value, LF_SCALE_F);
+            base_val = light_val / (d * d);
+        }
+    }
+
+    float add = base_val * angle * spotscale;
+    float3 col = L.col_sfall.xyz * add;
+
+    if (use_normal && !nodirt) {
+        if ((L.flags & 4u) != 0u) {
+            col *= dirtscale_default;
+        } else if ((L.flags & 8u) != 0u) {
+            if (occlusion > 0.0f) {
+                float dgain = L.dirt_params.y;
+                float outDirt = (dgain == 1.0f) ? occlusion : pow(occlusion, dgain);
+                outDirt = min(outDirt, 1.0f) * L.dirt_params.x;
+                outDirt = min(outDirt, 1.0f);
+                if ((L.flags & 16u) != 0u) {
+                    float onR = L.dirt_params.z;
+                    float offR = L.dirt_params.w;
+                    if (dist < offR) {
+                        outDirt = 0.0f;
+                    } else if (dist < onR) {
+                        float frac = (dist - offR) / max(onR - offR, 1e-6f);
+                        outDirt *= frac;
+                    }
+                }
+                col *= (1.0f - outDirt);
+            }
+        }
+    }
+
+    if (fabs((col.x + col.y + col.z) * (1.0f / 3.0f)) <= gate) {
+        return false;
+    }
+
+    out_dir = dir;
+    out_dist = dist;
+    out_add = add;
+    out_color = col;
+    return true;
+}
+
+kernel void trace_entity_opaque(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    device const GpuEntityLight *lights [[buffer(1)]],
+    device const DirectSample *samples [[buffer(2)]],
+    device const uint *light_refs [[buffer(3)]],
+    device const VplWarpTask *tasks [[buffer(4)]],
+    device DirectOut *out_direct [[buffer(5)]],
+    constant DirectDispatchParams &dp [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint warp_id = gid >> 5;
+    uint lane = gid & 31u;
+    if (warp_id >= dp.task_count) return;
+
+    VplWarpTask task = tasks[warp_id];
+    uint sample_count = task.counts_packed & 0xFFu;
+    if (lane >= sample_count) return;
+    uint ref_count = task.counts_packed >> 8;
+
+    DirectSample samp = samples[task.sample_base + lane];
+    float3 sp = samp.pos_meta.xyz;
+    uint meta = as_type<uint>(samp.pos_meta.w);
+    bool twosided = (meta & 0x40000000u) != 0u;
+    bool nodirt = (meta & 0x80000000u) != 0u;
+    float3 sn = samp.norm_dirtdef.xyz;
+    float dirtdef = samp.norm_dirtdef.w;
+    float occ = samp.occ_pad.x;
+
+    float3 accum_col = float3(0.0f);
+    float3 accum_dir = float3(0.0f);
+    bool any_hit = false;
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(true);
+
+    for (uint lr = 0u; lr < ref_count; ++lr) {
+        device const GpuEntityLight &L = lights[light_refs[task.vpl_ref_base + lr]];
+        float3 dir, col;
+        float dist, add;
+        if (!eval_entity_attenuation(L, sp, true, sn, twosided, nodirt, dirtdef, occ, dp.gate, dir, dist, add, col)) {
+            continue;
+        }
+        ray r;
+        r.origin = sp;
+        r.direction = dir;
+        r.min_distance = 0.0f;
+        r.max_distance = dist;
+        auto res = it.intersect(r, accel);
+        if (res.type == intersection_type::none) {
+            accum_col += col;
+            accum_dir += dir * add;
+            any_hit = true;
+        }
+    }
+
+    DirectOut o;
+    o.col_hit = float4(accum_col, any_hit ? 1.0f : 0.0f);
+    o.dir_pad = float4(accum_dir, 0.0f);
+    out_direct[task.out_base + lane] = o;
+}
+
+kernel void trace_entity_filtered(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    intersection_function_table<triangle_data> ift [[buffer(1)]],
+    device const GpuEntityLight *lights [[buffer(2)]],
+    device const DirectSample *samples [[buffer(3)]],
+    device const uint *light_refs [[buffer(4)]],
+    device const VplWarpTask *tasks [[buffer(5)]],
+    device DirectOut *out_direct [[buffer(6)]],
+    device DynStyleRecord *dyn_records [[buffer(7)]],
+    device atomic_uint *dyn_count [[buffer(8)]],
+    constant DirectDispatchParams &dp [[buffer(9)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint warp_id = gid >> 5;
+    uint lane = gid & 31u;
+    if (warp_id >= dp.task_count) return;
+
+    VplWarpTask task = tasks[warp_id];
+    uint sample_count = task.counts_packed & 0xFFu;
+    if (lane >= sample_count) return;
+    uint ref_count = task.counts_packed >> 8;
+
+    DirectSample samp = samples[task.sample_base + lane];
+    float3 sp = samp.pos_meta.xyz;
+    uint meta = as_type<uint>(samp.pos_meta.w);
+    uint self_mid = meta & 0x3FFFFFFFu;
+    bool twosided = (meta & 0x40000000u) != 0u;
+    bool nodirt = (meta & 0x80000000u) != 0u;
+    float3 sn = samp.norm_dirtdef.xyz;
+    float dirtdef = samp.norm_dirtdef.w;
+    float occ = samp.occ_pad.x;
+
+    float3 accum_col = float3(0.0f);
+    float3 accum_dir = float3(0.0f);
+    bool any_hit = false;
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(true);
+
+    for (uint lr = 0u; lr < ref_count; ++lr) {
+        device const GpuEntityLight &L = lights[light_refs[task.vpl_ref_base + lr]];
+        float3 dir, col;
+        float dist, add;
+        if (!eval_entity_attenuation(L, sp, true, sn, twosided, nodirt, dirtdef, occ, dp.gate, dir, dist, add, col)) {
+            continue;
+        }
+        ray r;
+        r.origin = sp;
+        r.direction = dir;
+        r.min_distance = 0.0f;
+        r.max_distance = dist;
+
+        FilterPayload p;
+        p.self_model_idx = self_mid;
+        p.shadowmask = 1;
+        p.dynamic_style = 0;
+        p.glass_rgb_hit = uchar4(0, 0, 0, 0);
+        p.glass_opacity = 0.0f;
+
+        auto res = it.intersect(r, accel, ift, p);
+        if (res.type == intersection_type::none) {
+            if (p.glass_rgb_hit.w != 0) {
+                float3 glasscol = float3(p.glass_rgb_hit.xyz) * (1.0f / 255.0f);
+                col = mix(col, col * glasscol, p.glass_opacity);
+            }
+            if (((L.flags & 32u) != 0u) && p.dynamic_style != 0) {
+                uint idx = atomic_fetch_add_explicit(dyn_count, 1u, memory_order_relaxed);
+                if (idx < dp.dyn_capacity) {
+                    dyn_records[idx].task_idx = warp_id;
+                    dyn_records[idx].lane = lane;
+                    dyn_records[idx].dynamic_style = p.dynamic_style;
+                    dyn_records[idx]._pad0 = 0u;
+                    dyn_records[idx].col_pad = float4(col, 0.0f);
+                    dyn_records[idx].dir_pad = float4(dir * add, 0.0f);
+                }
+            } else {
+                accum_col += col;
+                accum_dir += dir * add;
+                any_hit = true;
+            }
+        }
+    }
+
+    DirectOut o;
+    o.col_hit = float4(accum_col, any_hit ? 1.0f : 0.0f);
+    o.dir_pad = float4(accum_dir, 0.0f);
+    out_direct[task.out_base + lane] = o;
+}
+
+kernel void trace_sky_native_opaque(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    device const GpuSun *suns [[buffer(1)]],
+    device const DirectSample *samples [[buffer(2)]],
+    device const uint *sun_refs [[buffer(3)]],
+    device const VplWarpTask *tasks [[buffer(4)]],
+    device DirectOut *out_direct [[buffer(5)]],
+    device const uint *sky_tex_ids [[buffer(6)]],
+    constant DirectDispatchParams &dp [[buffer(7)]],
+    constant SceneParams &sp_scene [[buffer(8)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint warp_id = gid >> 5;
+    uint lane = gid & 31u;
+    if (warp_id >= dp.task_count) return;
+
+    VplWarpTask task = tasks[warp_id];
+    uint sample_count = task.counts_packed & 0xFFu;
+    if (lane >= sample_count) return;
+    uint ref_count = task.counts_packed >> 8;
+
+    DirectSample samp = samples[task.sample_base + lane];
+    float3 sp = samp.pos_meta.xyz;
+    uint meta = as_type<uint>(samp.pos_meta.w);
+    bool twosided = (meta & 0x40000000u) != 0u;
+    float3 sn = samp.norm_dirtdef.xyz;
+    float dirtdef = samp.norm_dirtdef.w;
+
+    float3 accum_col = float3(0.0f);
+    float3 accum_dir = float3(0.0f);
+    bool any_hit = false;
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(false);
+
+    for (uint sr = 0u; sr < ref_count; ++sr) {
+        device const GpuSun &sun = suns[sun_refs[task.vpl_ref_base + sr]];
+        float3 incoming = sun.dir_light.xyz;
+        float angle = dot(incoming, sn);
+        if (twosided && angle < 0.0f) angle = -angle;
+        angle = max(0.0f, angle);
+        angle = (1.0f - sun.col_ang.w) + sun.col_ang.w * angle;
+        float val = angle * sun.dir_light.w;
+        if ((sun.flags & 1u) != 0u) val *= dirtdef;
+        float3 col = sun.col_ang.xyz * val;
+        if (fabs((col.x + col.y + col.z) * (1.0f / 3.0f)) <= dp.gate) continue;
+
+        ray r;
+        r.origin = sp;
+        r.direction = incoming;
+        r.min_distance = 0.0f;
+        r.max_distance = dp.max_sky_dist;
+
+        auto res = it.intersect(r, accel);
+        if (res.type != intersection_type::none && res.geometry_id == sp_scene.sky_geom_id) {
+            uint hit_tid = sky_tex_ids[res.primitive_id];
+            if (sun.expected_sky_tex_id == 0xFFFFFFFEu || sun.expected_sky_tex_id == hit_tid) {
+                accum_col += col;
+                accum_dir += incoming * val;
+                any_hit = true;
+            }
+        }
+    }
+
+    DirectOut o;
+    o.col_hit = float4(accum_col, any_hit ? 1.0f : 0.0f);
+    o.dir_pad = float4(accum_dir, 0.0f);
+    out_direct[task.out_base + lane] = o;
+}
+
+kernel void trace_sky_native_filtered(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    intersection_function_table<triangle_data> ift [[buffer(1)]],
+    device const GpuSun *suns [[buffer(2)]],
+    device const DirectSample *samples [[buffer(3)]],
+    device const uint *sun_refs [[buffer(4)]],
+    device const VplWarpTask *tasks [[buffer(5)]],
+    device DirectOut *out_direct [[buffer(6)]],
+    device DynStyleRecord *dyn_records [[buffer(7)]],
+    device atomic_uint *dyn_count [[buffer(8)]],
+    device const uint *sky_tex_ids [[buffer(9)]],
+    constant DirectDispatchParams &dp [[buffer(10)]],
+    constant SceneParams &sp_scene [[buffer(11)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint warp_id = gid >> 5;
+    uint lane = gid & 31u;
+    if (warp_id >= dp.task_count) return;
+
+    VplWarpTask task = tasks[warp_id];
+    uint sample_count = task.counts_packed & 0xFFu;
+    if (lane >= sample_count) return;
+    uint ref_count = task.counts_packed >> 8;
+
+    DirectSample samp = samples[task.sample_base + lane];
+    float3 sp = samp.pos_meta.xyz;
+    uint meta = as_type<uint>(samp.pos_meta.w);
+    uint self_mid = meta & 0x3FFFFFFFu;
+    bool twosided = (meta & 0x40000000u) != 0u;
+    float3 sn = samp.norm_dirtdef.xyz;
+    float dirtdef = samp.norm_dirtdef.w;
+
+    float3 accum_col = float3(0.0f);
+    float3 accum_dir = float3(0.0f);
+    bool any_hit = false;
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(false);
+
+    for (uint sr = 0u; sr < ref_count; ++sr) {
+        device const GpuSun &sun = suns[sun_refs[task.vpl_ref_base + sr]];
+        float3 incoming = sun.dir_light.xyz;
+        float angle = dot(incoming, sn);
+        if (twosided && angle < 0.0f) angle = -angle;
+        angle = max(0.0f, angle);
+        angle = (1.0f - sun.col_ang.w) + sun.col_ang.w * angle;
+        float val = angle * sun.dir_light.w;
+        if ((sun.flags & 1u) != 0u) val *= dirtdef;
+        float3 col = sun.col_ang.xyz * val;
+        if (fabs((col.x + col.y + col.z) * (1.0f / 3.0f)) <= dp.gate) continue;
+
+        ray r;
+        r.origin = sp;
+        r.direction = incoming;
+        r.min_distance = 0.0f;
+        r.max_distance = dp.max_sky_dist;
+
+        FilterPayload p;
+        p.self_model_idx = self_mid;
+        p.shadowmask = 1;
+        p.dynamic_style = 0;
+        p.glass_rgb_hit = uchar4(0, 0, 0, 0);
+        p.glass_opacity = 0.0f;
+
+        auto res = it.intersect(r, accel, ift, p);
+        if (res.type != intersection_type::none && res.geometry_id == sp_scene.sky_geom_id) {
+            uint hit_tid = sky_tex_ids[res.primitive_id];
+            if (sun.expected_sky_tex_id == 0xFFFFFFFEu || sun.expected_sky_tex_id == hit_tid) {
+                if (p.glass_rgb_hit.w != 0) {
+                    float3 glasscol = float3(p.glass_rgb_hit.xyz) * (1.0f / 255.0f);
+                    col = mix(col, col * glasscol, p.glass_opacity);
+                }
+                if (((sun.flags & 2u) != 0u) && p.dynamic_style != 0) {
+                    uint idx = atomic_fetch_add_explicit(dyn_count, 1u, memory_order_relaxed);
+                    if (idx < dp.dyn_capacity) {
+                        dyn_records[idx].task_idx = warp_id;
+                        dyn_records[idx].lane = lane;
+                        dyn_records[idx].dynamic_style = p.dynamic_style;
+                        dyn_records[idx]._pad0 = 0u;
+                        dyn_records[idx].col_pad = float4(col, 0.0f);
+                        dyn_records[idx].dir_pad = float4(incoming * val, 0.0f);
+                    }
+                } else {
+                    accum_col += col;
+                    accum_dir += incoming * val;
+                    any_hit = true;
+                }
+            }
+        }
+    }
+
+    DirectOut o;
+    o.col_hit = float4(accum_col, any_hit ? 1.0f : 0.0f);
+    o.dir_pad = float4(accum_dir, 0.0f);
+    out_direct[task.out_base + lane] = o;
+}
+
+// Directional LightGrid 6-side accumulation helper (matches lightgrid_sample_t::add)
+inline void lg_accum_add(thread float3 c[6], thread float3 &undir, float3 col, float3 dir, float anglescale)
+{
+    float mc = 0.0f;
+    if (dir.x >= 0.0f) { float a = mix(1.0f,  dir.x, anglescale); c[0] += col * a; mc = max(mc, a); }
+    if (dir.x <= 0.0f) { float a = mix(1.0f, -dir.x, anglescale); c[1] += col * a; mc = max(mc, a); }
+    if (dir.y >= 0.0f) { float a = mix(1.0f,  dir.y, anglescale); c[2] += col * a; mc = max(mc, a); }
+    if (dir.y <= 0.0f) { float a = mix(1.0f, -dir.y, anglescale); c[3] += col * a; mc = max(mc, a); }
+    if (dir.z >= 0.0f) { float a = mix(1.0f,  dir.z, anglescale); c[4] += col * a; mc = max(mc, a); }
+    if (dir.z <= 0.0f) { float a = mix(1.0f, -dir.z, anglescale); c[5] += col * a; mc = max(mc, a); }
+    undir += col * mc;
+}
+
+inline void store_lg_out(device LgOut *out_lg, uint idx, thread const float3 c[6], float3 undir, bool any_hit)
+{
+    LgOut o;
+    for (int i = 0; i < 6; ++i) o.c[i] = float4(c[i], 0.0f);
+    o.undir_hit = float4(undir, any_hit ? 1.0f : 0.0f);
+    out_lg[idx] = o;
+}
+
+kernel void trace_lg_entity_opaque(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    device const GpuEntityLight *lights [[buffer(1)]],
+    device const float4 *samples [[buffer(2)]],
+    device const uint *light_refs [[buffer(3)]],
+    device const VplWarpTask *tasks [[buffer(4)]],
+    device LgOut *out_lg [[buffer(5)]],
+    constant DirectDispatchParams &dp [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint warp_id = gid >> 5;
+    uint lane = gid & 31u;
+    if (warp_id >= dp.task_count) return;
+    VplWarpTask task = tasks[warp_id];
+    uint sample_count = task.counts_packed & 0xFFu;
+    if (lane >= sample_count) return;
+    uint ref_count = task.counts_packed >> 8;
+
+    float3 sp = samples[task.sample_base + lane].xyz;
+    float3 c[6] = {float3(0), float3(0), float3(0), float3(0), float3(0), float3(0)};
+    float3 undir = float3(0.0f);
+    bool any_hit = false;
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(true);
+
+    for (uint lr = 0u; lr < ref_count; ++lr) {
+        device const GpuEntityLight &L = lights[light_refs[task.vpl_ref_base + lr]];
+        float3 dir, col;
+        float dist, add;
+        if (!eval_entity_attenuation(L, sp, false, float3(0), false, true, 1.0f, 0.0f, dp.gate, dir, dist, add, col)) {
+            continue;
+        }
+        ray r;
+        r.origin = sp;
+        r.direction = dir;
+        r.min_distance = 0.0f;
+        r.max_distance = dist;
+        if (it.intersect(r, accel).type == intersection_type::none) {
+            lg_accum_add(c, undir, col, dir, L.fall_att_ang.z);
+            any_hit = true;
+        }
+    }
+    store_lg_out(out_lg, task.out_base + lane, c, undir, any_hit);
+}
+
+kernel void trace_lg_entity_filtered(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    intersection_function_table<triangle_data> ift [[buffer(1)]],
+    device const GpuEntityLight *lights [[buffer(2)]],
+    device const float4 *samples [[buffer(3)]],
+    device const uint *light_refs [[buffer(4)]],
+    device const VplWarpTask *tasks [[buffer(5)]],
+    device LgOut *out_lg [[buffer(6)]],
+    constant DirectDispatchParams &dp [[buffer(7)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint warp_id = gid >> 5;
+    uint lane = gid & 31u;
+    if (warp_id >= dp.task_count) return;
+    VplWarpTask task = tasks[warp_id];
+    uint sample_count = task.counts_packed & 0xFFu;
+    if (lane >= sample_count) return;
+    uint ref_count = task.counts_packed >> 8;
+
+    float3 sp = samples[task.sample_base + lane].xyz;
+    float3 c[6] = {float3(0), float3(0), float3(0), float3(0), float3(0), float3(0)};
+    float3 undir = float3(0.0f);
+    bool any_hit = false;
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(true);
+
+    for (uint lr = 0u; lr < ref_count; ++lr) {
+        device const GpuEntityLight &L = lights[light_refs[task.vpl_ref_base + lr]];
+        float3 dir, col;
+        float dist, add;
+        if (!eval_entity_attenuation(L, sp, false, float3(0), false, true, 1.0f, 0.0f, dp.gate, dir, dist, add, col)) {
+            continue;
+        }
+        ray r;
+        r.origin = sp;
+        r.direction = dir;
+        r.min_distance = 0.0f;
+        r.max_distance = dist;
+
+        FilterPayload p;
+        p.self_model_idx = MODEL_NONE;
+        p.shadowmask = 1;
+        p.dynamic_style = 0;
+        p.glass_rgb_hit = uchar4(0, 0, 0, 0);
+        p.glass_opacity = 0.0f;
+
+        if (it.intersect(r, accel, ift, p).type == intersection_type::none) {
+            if (p.glass_rgb_hit.w != 0) {
+                float3 glasscol = float3(p.glass_rgb_hit.xyz) * (1.0f / 255.0f);
+                col = mix(col, col * glasscol, p.glass_opacity);
+            }
+            lg_accum_add(c, undir, col, dir, L.fall_att_ang.z);
+            any_hit = true;
+        }
+    }
+    store_lg_out(out_lg, task.out_base + lane, c, undir, any_hit);
+}
+
+kernel void trace_lg_sky_opaque(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    device const GpuSun *suns [[buffer(1)]],
+    device const float4 *samples [[buffer(2)]],
+    device const uint *sun_refs [[buffer(3)]],
+    device const VplWarpTask *tasks [[buffer(4)]],
+    device LgOut *out_lg [[buffer(5)]],
+    device const uint *sky_tex_ids [[buffer(6)]],
+    constant DirectDispatchParams &dp [[buffer(7)]],
+    constant SceneParams &sp_scene [[buffer(8)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint warp_id = gid >> 5;
+    uint lane = gid & 31u;
+    if (warp_id >= dp.task_count) return;
+    VplWarpTask task = tasks[warp_id];
+    uint sample_count = task.counts_packed & 0xFFu;
+    if (lane >= sample_count) return;
+    uint ref_count = task.counts_packed >> 8;
+
+    float3 sp = samples[task.sample_base + lane].xyz;
+    float3 c[6] = {float3(0), float3(0), float3(0), float3(0), float3(0), float3(0)};
+    float3 undir = float3(0.0f);
+    bool any_hit = false;
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(false);
+
+    for (uint sr = 0u; sr < ref_count; ++sr) {
+        device const GpuSun &sun = suns[sun_refs[task.vpl_ref_base + sr]];
+        float3 incoming = sun.dir_light.xyz;
+        float3 col = sun.col_ang.xyz * sun.dir_light.w;
+        if (fabs((col.x + col.y + col.z) * (1.0f / 3.0f)) <= dp.gate) continue;
+
+        ray r;
+        r.origin = sp;
+        r.direction = incoming;
+        r.min_distance = 0.0f;
+        r.max_distance = dp.max_sky_dist;
+
+        auto res = it.intersect(r, accel);
+        if (res.type != intersection_type::none && res.geometry_id == sp_scene.sky_geom_id) {
+            uint hit_tid = sky_tex_ids[res.primitive_id];
+            if (sun.expected_sky_tex_id == 0xFFFFFFFEu || sun.expected_sky_tex_id == hit_tid) {
+                lg_accum_add(c, undir, col, incoming, sun.col_ang.w);
+                any_hit = true;
+            }
+        }
+    }
+    store_lg_out(out_lg, task.out_base + lane, c, undir, any_hit);
+}
+
+kernel void trace_lg_sky_filtered(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    intersection_function_table<triangle_data> ift [[buffer(1)]],
+    device const GpuSun *suns [[buffer(2)]],
+    device const float4 *samples [[buffer(3)]],
+    device const uint *sun_refs [[buffer(4)]],
+    device const VplWarpTask *tasks [[buffer(5)]],
+    device LgOut *out_lg [[buffer(6)]],
+    device const uint *sky_tex_ids [[buffer(7)]],
+    constant DirectDispatchParams &dp [[buffer(8)]],
+    constant SceneParams &sp_scene [[buffer(9)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint warp_id = gid >> 5;
+    uint lane = gid & 31u;
+    if (warp_id >= dp.task_count) return;
+    VplWarpTask task = tasks[warp_id];
+    uint sample_count = task.counts_packed & 0xFFu;
+    if (lane >= sample_count) return;
+    uint ref_count = task.counts_packed >> 8;
+
+    float3 sp = samples[task.sample_base + lane].xyz;
+    float3 c[6] = {float3(0), float3(0), float3(0), float3(0), float3(0), float3(0)};
+    float3 undir = float3(0.0f);
+    bool any_hit = false;
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(false);
+
+    for (uint sr = 0u; sr < ref_count; ++sr) {
+        device const GpuSun &sun = suns[sun_refs[task.vpl_ref_base + sr]];
+        float3 incoming = sun.dir_light.xyz;
+        float3 col = sun.col_ang.xyz * sun.dir_light.w;
+        if (fabs((col.x + col.y + col.z) * (1.0f / 3.0f)) <= dp.gate) continue;
+
+        ray r;
+        r.origin = sp;
+        r.direction = incoming;
+        r.min_distance = 0.0f;
+        r.max_distance = dp.max_sky_dist;
+
+        FilterPayload p;
+        p.self_model_idx = MODEL_NONE;
+        p.shadowmask = 1;
+        p.dynamic_style = 0;
+        p.glass_rgb_hit = uchar4(0, 0, 0, 0);
+        p.glass_opacity = 0.0f;
+
+        auto res = it.intersect(r, accel, ift, p);
+        if (res.type != intersection_type::none && res.geometry_id == sp_scene.sky_geom_id) {
+            uint hit_tid = sky_tex_ids[res.primitive_id];
+            if (sun.expected_sky_tex_id == 0xFFFFFFFEu || sun.expected_sky_tex_id == hit_tid) {
+                if (p.glass_rgb_hit.w != 0) {
+                    float3 glasscol = float3(p.glass_rgb_hit.xyz) * (1.0f / 255.0f);
+                    col = mix(col, col * glasscol, p.glass_opacity);
+                }
+                lg_accum_add(c, undir, col, incoming, sun.col_ang.w);
+                any_hit = true;
+            }
+        }
+    }
+    store_lg_out(out_lg, task.out_base + lane, c, undir, any_hit);
+}
+
+kernel void trace_lg_vpl_opaque(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    device const GpuVpl *vpls [[buffer(1)]],
+    device const float4 *vpl_points [[buffer(2)]],
+    device const float4 *samples [[buffer(3)]],
+    device const uint *vpl_refs [[buffer(4)]],
+    device const VplWarpTask *tasks [[buffer(5)]],
+    device LgOut *out_lg [[buffer(6)]],
+    constant VplDispatchParams &vp [[buffer(7)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint warp_id = gid >> 5;
+    uint lane = gid & 31u;
+    if (warp_id >= vp.task_count) return;
+    VplWarpTask task = tasks[warp_id];
+    uint sample_count = task.counts_packed & 0xFFu;
+    if (lane >= sample_count) return;
+    uint vpl_ref_count = task.counts_packed >> 8;
+
+    float3 sp = samples[task.sample_base + lane].xyz;
+    float3 c[6] = {float3(0), float3(0), float3(0), float3(0), float3(0), float3(0)};
+    float3 undir = float3(0.0f);
+    bool any_hit = false;
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(true);
+
+    for (uint vr = 0u; vr < vpl_ref_count; ++vr) {
+        GpuVpl vpl = vpls[vpl_refs[task.vpl_ref_base + vr]];
+        float3 vnorm = vpl.norm_atten.xyz;
+        float scale_atten = vpl.norm_atten.w;
+        float3 col_int = vpl.col_maxdsq.xyz;
+        float max_dsq = vpl.col_maxdsq.w;
+        bool omni = (vpl.flags & 1u) != 0u;
+        bool rescale = (vpl.flags & 2u) != 0u;
+        uint p0 = vpl.first_point;
+        uint p1 = p0 + vpl.point_count;
+
+        for (uint pi = p0; pi < p1; ++pi) {
+            float3 pos = vpl_points[pi].xyz;
+            float3 dir = sp - pos;
+            float raw_len_sq = dot(dir, dir);
+            if (raw_len_sq >= max_dsq) continue;
+
+            float inv_dist = rsqrt(max(raw_len_sq, 0.0001f));
+            float dist = (raw_len_sq >= 0.0001f) ? (raw_len_sq * inv_dist) : 0.01f;
+            dir *= inv_dist;
+
+            float dotProductFactor;
+            if (!omni) {
+                float dp1 = dot(vnorm, dir);
+                if (dp1 < -LIGHT_ANGLE_EPSILON) continue;
+                dotProductFactor = rescale ? (0.5f + dp1 * 0.5f) : dp1;
+            } else {
+                dotProductFactor = 0.5f;
+            }
+            if (dotProductFactor <= 0.0f) continue;
+
+            float eval_dist = omni ? (dist + vp.skydist) : dist;
+            float d_clamped = max(scale_atten * eval_dist, vp.hotspot_clamp);
+            float3 indirect = col_int * (dotProductFactor / (d_clamped * d_clamped));
+            if (indirect.x <= vp.surflight_gate && indirect.y <= vp.surflight_gate && indirect.z <= vp.surflight_gate) {
+                continue;
+            }
+
+            ray r;
+            r.origin = pos;
+            r.direction = dir;
+            r.min_distance = 0.0f;
+            r.max_distance = dist;
+            if (it.intersect(r, accel).type == intersection_type::none) {
+                lg_accum_add(c, undir, indirect, -dir, 1.0f);
+                any_hit = true;
+            }
+        }
+    }
+    store_lg_out(out_lg, task.out_base + lane, c, undir, any_hit);
+}
+
+kernel void trace_lg_vpl_filtered(
+    primitive_acceleration_structure accel [[buffer(0)]],
+    intersection_function_table<triangle_data> ift [[buffer(1)]],
+    device const GpuVpl *vpls [[buffer(2)]],
+    device const float4 *vpl_points [[buffer(3)]],
+    device const float4 *samples [[buffer(4)]],
+    device const uint *vpl_refs [[buffer(5)]],
+    device const VplWarpTask *tasks [[buffer(6)]],
+    device LgOut *out_lg [[buffer(7)]],
+    constant VplDispatchParams &vp [[buffer(8)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint warp_id = gid >> 5;
+    uint lane = gid & 31u;
+    if (warp_id >= vp.task_count) return;
+    VplWarpTask task = tasks[warp_id];
+    uint sample_count = task.counts_packed & 0xFFu;
+    if (lane >= sample_count) return;
+    uint vpl_ref_count = task.counts_packed >> 8;
+
+    float3 sp = samples[task.sample_base + lane].xyz;
+    float3 c[6] = {float3(0), float3(0), float3(0), float3(0), float3(0), float3(0)};
+    float3 undir = float3(0.0f);
+    bool any_hit = false;
+
+    intersector<triangle_data> it;
+    it.accept_any_intersection(true);
+
+    for (uint vr = 0u; vr < vpl_ref_count; ++vr) {
+        GpuVpl vpl = vpls[vpl_refs[task.vpl_ref_base + vr]];
+        float3 vnorm = vpl.norm_atten.xyz;
+        float scale_atten = vpl.norm_atten.w;
+        float3 col_int = vpl.col_maxdsq.xyz;
+        float max_dsq = vpl.col_maxdsq.w;
+        bool omni = (vpl.flags & 1u) != 0u;
+        bool rescale = (vpl.flags & 2u) != 0u;
+        uint p0 = vpl.first_point;
+        uint p1 = p0 + vpl.point_count;
+
+        for (uint pi = p0; pi < p1; ++pi) {
+            float3 pos = vpl_points[pi].xyz;
+            float3 dir = sp - pos;
+            float raw_len_sq = dot(dir, dir);
+            if (raw_len_sq >= max_dsq) continue;
+
+            float inv_dist = rsqrt(max(raw_len_sq, 0.0001f));
+            float dist = (raw_len_sq >= 0.0001f) ? (raw_len_sq * inv_dist) : 0.01f;
+            dir *= inv_dist;
+
+            float dotProductFactor;
+            if (!omni) {
+                float dp1 = dot(vnorm, dir);
+                if (dp1 < -LIGHT_ANGLE_EPSILON) continue;
+                dotProductFactor = rescale ? (0.5f + dp1 * 0.5f) : dp1;
+            } else {
+                dotProductFactor = 0.5f;
+            }
+            if (dotProductFactor <= 0.0f) continue;
+
+            float eval_dist = omni ? (dist + vp.skydist) : dist;
+            float d_clamped = max(scale_atten * eval_dist, vp.hotspot_clamp);
+            float3 indirect = col_int * (dotProductFactor / (d_clamped * d_clamped));
+            if (indirect.x <= vp.surflight_gate && indirect.y <= vp.surflight_gate && indirect.z <= vp.surflight_gate) {
+                continue;
+            }
+
+            ray r;
+            r.origin = pos;
+            r.direction = dir;
+            r.min_distance = 0.0f;
+            r.max_distance = dist;
+
+            FilterPayload p;
+            p.self_model_idx = MODEL_NONE;
+            p.shadowmask = 1;
+            p.dynamic_style = 0;
+            p.glass_rgb_hit = uchar4(0, 0, 0, 0);
+            p.glass_opacity = 0.0f;
+
+            if (it.intersect(r, accel, ift, p).type == intersection_type::none) {
+                if (p.glass_rgb_hit.w != 0) {
+                    float3 glasscol = float3(p.glass_rgb_hit.xyz) * (1.0f / 255.0f);
+                    indirect = mix(indirect, indirect * glasscol, p.glass_opacity);
+                }
+                lg_accum_add(c, undir, indirect, -dir, 1.0f);
+                any_hit = true;
+            }
+        }
+    }
+    store_lg_out(out_lg, task.out_base + lane, c, undir, any_hit);
+}
 )";
 
 struct MetalSlotState
@@ -742,11 +1782,53 @@ struct MetalVplSlotState
     id<MTLCommandBuffer> inFlight = nil;
 };
 
+struct MetalDirtSlotState
+{
+    id<MTLBuffer> sampleBuf = nil;
+    id<MTLBuffer> outBuf = nil;
+    size_t sampleCap = 0;
+    size_t outCap = 0;
+    id<MTLCommandBuffer> inFlight = nil;
+};
+
+struct MetalDirectSlotState
+{
+    id<MTLBuffer> sampleBuf = nil;
+    id<MTLBuffer> refBuf = nil;
+    id<MTLBuffer> taskBuf = nil;
+    id<MTLBuffer> outBuf = nil;
+    id<MTLBuffer> dynRecBuf = nil;
+    id<MTLBuffer> dynCountBuf = nil;
+    size_t sampleCap = 0;
+    size_t refCap = 0;
+    size_t taskCap = 0;
+    size_t outCap = 0;
+    uint32_t dynCap = 0;
+    id<MTLCommandBuffer> inFlight = nil;
+};
+
+struct MetalLgSlotState
+{
+    id<MTLBuffer> sampleBuf = nil;
+    id<MTLBuffer> refBuf = nil;
+    id<MTLBuffer> taskBuf = nil;
+    id<MTLBuffer> outBuf = nil;
+    size_t sampleCap = 0;
+    size_t refCap = 0;
+    size_t taskCap = 0;
+    size_t outCap = 0;
+    id<MTLCommandBuffer> inFlight = nil;
+};
+
 struct MetalContext
 {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> library = nil;
+
+    id<MTLFunction> fnAcceptAll = nil;
+    id<MTLFunction> fnSolidChan = nil;
+    id<MTLFunction> fnFilterTri = nil;
 
     id<MTLComputePipelineState> psoOccOpaque = nil;
     id<MTLComputePipelineState> psoOccFiltered = nil;
@@ -757,10 +1839,30 @@ struct MetalContext
     id<MTLComputePipelineState> psoVplOpaque = nil;
     id<MTLComputePipelineState> psoVplFiltered = nil;
 
+    // Lazy-initialized native compute pipelines
+    id<MTLComputePipelineState> psoDirtNativeOpaque = nil;
+    id<MTLComputePipelineState> psoDirtNativeFiltered = nil;
+    id<MTLComputePipelineState> psoEntityOpaque = nil;
+    id<MTLComputePipelineState> psoEntityFiltered = nil;
+    id<MTLComputePipelineState> psoSkyNativeOpaque = nil;
+    id<MTLComputePipelineState> psoSkyNativeFiltered = nil;
+    id<MTLComputePipelineState> psoLgEntityOpaque = nil;
+    id<MTLComputePipelineState> psoLgEntityFiltered = nil;
+    id<MTLComputePipelineState> psoLgSkyOpaque = nil;
+    id<MTLComputePipelineState> psoLgSkyFiltered = nil;
+    id<MTLComputePipelineState> psoLgVplOpaque = nil;
+    id<MTLComputePipelineState> psoLgVplFiltered = nil;
+
     id<MTLIntersectionFunctionTable> iftOccFiltered = nil;
     id<MTLIntersectionFunctionTable> iftDirtFiltered = nil;
     id<MTLIntersectionFunctionTable> iftSkyFiltered = nil;
     id<MTLIntersectionFunctionTable> iftVplFiltered = nil;
+    id<MTLIntersectionFunctionTable> iftDirtNativeFiltered = nil;
+    id<MTLIntersectionFunctionTable> iftEntityFiltered = nil;
+    id<MTLIntersectionFunctionTable> iftSkyNativeFiltered = nil;
+    id<MTLIntersectionFunctionTable> iftLgEntityFiltered = nil;
+    id<MTLIntersectionFunctionTable> iftLgSkyFiltered = nil;
+    id<MTLIntersectionFunctionTable> iftLgVplFiltered = nil;
 
     id<MTLAccelerationStructure> accel = nil;
     // Keep vertex/index buffers alive for AS lifetime if needed
@@ -775,6 +1877,9 @@ struct MetalContext
 
     id<MTLBuffer> vplBuf = nil;
     id<MTLBuffer> vplPointsBuf = nil;
+    id<MTLBuffer> dirtVecsBuf = nil;
+    id<MTLBuffer> entityLightsBuf = nil;
+    id<MTLBuffer> sunsBuf = nil;
 
     gpu_scene_params_t sceneParams{};
     bool hasFilterGeom = false;
@@ -783,6 +1888,9 @@ struct MetalContext
     std::unordered_map<const img::texture *, uint32_t> skyTexMap;
     MetalSlotState slots[2];
     MetalVplSlotState vplSlots[2];
+    MetalDirtSlotState dirtSlots[2];
+    MetalDirectSlotState directSlots[2];
+    MetalLgSlotState lgSlots[2];
 };
 
 static MetalContext g_metal;
@@ -866,6 +1974,32 @@ static id<MTLComputePipelineState> BuildLinkedPSO(
     return pso;
 }
 
+static id<MTLComputePipelineState> EnsureLazyPSO(
+    __strong id<MTLComputePipelineState> &pso, __strong id<MTLIntersectionFunctionTable> *iftOut,
+    NSString *fnName, bool filtered)
+{
+    if (pso) {
+        return pso;
+    }
+    id<MTLFunction> kernFn = [g_metal.library newFunctionWithName:fnName];
+    NSArray<id<MTLFunction>> *linked =
+        filtered ? @[g_metal.fnAcceptAll, g_metal.fnSolidChan, g_metal.fnFilterTri] : nil;
+    pso = BuildLinkedPSO(g_metal.device, kernFn, linked);
+    if (pso && filtered && iftOut) {
+        *iftOut = BuildIFT(pso, g_metal.fnAcceptAll, g_metal.fnSolidChan, g_metal.fnFilterTri);
+    }
+    return pso;
+}
+
+static void DeclareFilterResources(id<MTLComputeCommandEncoder> enc)
+{
+    [enc useResource:g_metal.filterTrisBuf usage:MTLResourceUsageRead];
+    [enc useResource:g_metal.filterTexPixelsBuf usage:MTLResourceUsageRead];
+    [enc useResource:g_metal.modelSwitchStylesBuf usage:MTLResourceUsageRead];
+    [enc useResource:g_metal.solidChannelMasksBuf usage:MTLResourceUsageRead];
+    [enc useResource:g_metal.sceneParamsBuf usage:MTLResourceUsageRead];
+}
+
 } // namespace
 
 bool Metal_IsAvailable()
@@ -915,11 +2049,55 @@ void ResetMetal()
             g_metal.vplSlots[i].vplRefCap = 0;
             g_metal.vplSlots[i].taskCap = 0;
             g_metal.vplSlots[i].outCap = 0;
+
+            if (g_metal.dirtSlots[i].inFlight) {
+                [g_metal.dirtSlots[i].inFlight waitUntilCompleted];
+                g_metal.dirtSlots[i].inFlight = nil;
+            }
+            g_metal.dirtSlots[i].sampleBuf = nil;
+            g_metal.dirtSlots[i].outBuf = nil;
+            g_metal.dirtSlots[i].sampleCap = 0;
+            g_metal.dirtSlots[i].outCap = 0;
+
+            if (g_metal.directSlots[i].inFlight) {
+                [g_metal.directSlots[i].inFlight waitUntilCompleted];
+                g_metal.directSlots[i].inFlight = nil;
+            }
+            g_metal.directSlots[i].sampleBuf = nil;
+            g_metal.directSlots[i].refBuf = nil;
+            g_metal.directSlots[i].taskBuf = nil;
+            g_metal.directSlots[i].outBuf = nil;
+            g_metal.directSlots[i].dynRecBuf = nil;
+            g_metal.directSlots[i].dynCountBuf = nil;
+            g_metal.directSlots[i].sampleCap = 0;
+            g_metal.directSlots[i].refCap = 0;
+            g_metal.directSlots[i].taskCap = 0;
+            g_metal.directSlots[i].outCap = 0;
+            g_metal.directSlots[i].dynCap = 0;
+
+            if (g_metal.lgSlots[i].inFlight) {
+                [g_metal.lgSlots[i].inFlight waitUntilCompleted];
+                g_metal.lgSlots[i].inFlight = nil;
+            }
+            g_metal.lgSlots[i].sampleBuf = nil;
+            g_metal.lgSlots[i].refBuf = nil;
+            g_metal.lgSlots[i].taskBuf = nil;
+            g_metal.lgSlots[i].outBuf = nil;
+            g_metal.lgSlots[i].sampleCap = 0;
+            g_metal.lgSlots[i].refCap = 0;
+            g_metal.lgSlots[i].taskCap = 0;
+            g_metal.lgSlots[i].outCap = 0;
         }
         g_metal.iftOccFiltered = nil;
         g_metal.iftDirtFiltered = nil;
         g_metal.iftSkyFiltered = nil;
         g_metal.iftVplFiltered = nil;
+        g_metal.iftDirtNativeFiltered = nil;
+        g_metal.iftEntityFiltered = nil;
+        g_metal.iftSkyNativeFiltered = nil;
+        g_metal.iftLgEntityFiltered = nil;
+        g_metal.iftLgSkyFiltered = nil;
+        g_metal.iftLgVplFiltered = nil;
         g_metal.psoOccOpaque = nil;
         g_metal.psoOccFiltered = nil;
         g_metal.psoDirtOpaque = nil;
@@ -928,8 +2106,26 @@ void ResetMetal()
         g_metal.psoSkyFiltered = nil;
         g_metal.psoVplOpaque = nil;
         g_metal.psoVplFiltered = nil;
+        g_metal.psoDirtNativeOpaque = nil;
+        g_metal.psoDirtNativeFiltered = nil;
+        g_metal.psoEntityOpaque = nil;
+        g_metal.psoEntityFiltered = nil;
+        g_metal.psoSkyNativeOpaque = nil;
+        g_metal.psoSkyNativeFiltered = nil;
+        g_metal.psoLgEntityOpaque = nil;
+        g_metal.psoLgEntityFiltered = nil;
+        g_metal.psoLgSkyOpaque = nil;
+        g_metal.psoLgSkyFiltered = nil;
+        g_metal.psoLgVplOpaque = nil;
+        g_metal.psoLgVplFiltered = nil;
+        g_metal.fnAcceptAll = nil;
+        g_metal.fnSolidChan = nil;
+        g_metal.fnFilterTri = nil;
         g_metal.vplBuf = nil;
         g_metal.vplPointsBuf = nil;
+        g_metal.dirtVecsBuf = nil;
+        g_metal.entityLightsBuf = nil;
+        g_metal.sunsBuf = nil;
         g_metal.accel = nil;
         g_metal.geomBuffers.clear();
         g_metal.skyTexIdsBuf = nil;
@@ -1269,6 +2465,9 @@ bool Metal_TraceInit(const mbsp_t *bsp, const std::vector<const mface_t *> &skyf
         id<MTLFunction> fnAcceptAll = [lib newFunctionWithName:@"accept_all_fn"];
         id<MTLFunction> fnSolidChan = [lib newFunctionWithName:@"solid_channel_filter_fn"];
         id<MTLFunction> fnFilterTri = [lib newFunctionWithName:@"filter_tri_fn"];
+        g_metal.fnAcceptAll = fnAcceptAll;
+        g_metal.fnSolidChan = fnSolidChan;
+        g_metal.fnFilterTri = fnFilterTri;
         NSArray<id<MTLFunction>> *linked = @[fnAcceptAll, fnSolidChan, fnFilterTri];
 
         g_metal.psoOccOpaque = BuildLinkedPSO(dev, [lib newFunctionWithName:@"trace_occlusion_opaque"], nil);
@@ -1592,6 +2791,541 @@ void Metal_WaitVplSlot(int slot_idx)
     Q_assert(slot_idx == 0 || slot_idx == 1);
     @autoreleasepool {
         MetalVplSlotState &slot = g_metal.vplSlots[slot_idx];
+        if (slot.inFlight) {
+            [slot.inFlight waitUntilCompleted];
+            slot.inFlight = nil;
+        }
+    }
+}
+
+void Metal_UploadDirtVectors(const qvec3f *vecs, size_t count)
+{
+    Q_assert(g_metal.initialized);
+    @autoreleasepool {
+        for (int i = 0; i < 2; ++i) {
+            if (g_metal.dirtSlots[i].inFlight) {
+                [g_metal.dirtSlots[i].inFlight waitUntilCompleted];
+                g_metal.dirtSlots[i].inFlight = nil;
+            }
+        }
+        std::vector<float> padded(std::max<size_t>(count, 1) * 4, 0.0f);
+        for (size_t i = 0; i < count; ++i) {
+            padded[i * 4 + 0] = vecs[i][0];
+            padded[i * 4 + 1] = vecs[i][1];
+            padded[i * 4 + 2] = vecs[i][2];
+            padded[i * 4 + 3] = 0.0f;
+        }
+        g_metal.dirtVecsBuf = [g_metal.device newBufferWithBytes:padded.data()
+                                                          length:padded.size() * sizeof(float)
+                                                         options:MTLResourceStorageModeShared];
+    }
+}
+
+metal_dirt_slot_t Metal_AcquireDirtSlot(int slot_idx, size_t min_samples)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    Q_assert(g_metal.initialized);
+    @autoreleasepool {
+        MetalDirtSlotState &slot = g_metal.dirtSlots[slot_idx];
+        if (slot.inFlight) {
+            [slot.inFlight waitUntilCompleted];
+            slot.inFlight = nil;
+        }
+        EnsureBufCap(slot.sampleBuf, slot.sampleCap, std::max<size_t>(min_samples, 1), sizeof(metal_dirt_sample_t), 65536);
+        EnsureBufCap(slot.outBuf, slot.outCap, std::max<size_t>(min_samples, 1), sizeof(float), 65536);
+
+        metal_dirt_slot_t out;
+        out.samples = static_cast<metal_dirt_sample_t *>(slot.sampleBuf.contents);
+        out.out_occlusion = static_cast<float *>(slot.outBuf.contents);
+        return out;
+    }
+}
+
+void Metal_SubmitDirtSlot(int slot_idx, size_t sample_count, uint32_t num_vecs, float dirtdepth)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    Q_assert(g_metal.initialized);
+    if (sample_count == 0 || num_vecs == 0) {
+        return;
+    }
+    @autoreleasepool {
+        MetalDirtSlotState &slot = g_metal.dirtSlots[slot_idx];
+        Q_assert(slot.inFlight == nil);
+
+        id<MTLCommandBuffer> cmd = [g_metal.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        gpu_dirt_native_params_t dp{};
+        dp.sample_count = static_cast<uint32_t>(sample_count);
+        dp.num_vecs = num_vecs;
+        dp.dirtdepth = dirtdepth;
+        dp.inv_count_depth = 1.0f / (static_cast<float>(num_vecs) * dirtdepth);
+
+        id<MTLComputePipelineState> pso = nil;
+        if (g_metal.hasFilterGeom) {
+            pso = EnsureLazyPSO(
+                g_metal.psoDirtNativeFiltered, &g_metal.iftDirtNativeFiltered, @"trace_dirt_native_filtered", true);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setIntersectionFunctionTable:g_metal.iftDirtNativeFiltered atBufferIndex:1];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:2];
+            [enc setBuffer:g_metal.dirtVecsBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:4];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:5];
+            [enc setBuffer:g_metal.sceneParamsBuf offset:0 atIndex:6];
+            DeclareFilterResources(enc);
+        } else {
+            pso = EnsureLazyPSO(g_metal.psoDirtNativeOpaque, nullptr, @"trace_dirt_native_opaque", false);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:1];
+            [enc setBuffer:g_metal.dirtVecsBuf offset:0 atIndex:2];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:3];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+            [enc setBuffer:g_metal.sceneParamsBuf offset:0 atIndex:5];
+        }
+
+        const NSUInteger tgWidth = std::min<NSUInteger>(128, pso.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(sample_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        slot.inFlight = cmd;
+    }
+}
+
+void Metal_WaitDirtSlot(int slot_idx)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    @autoreleasepool {
+        MetalDirtSlotState &slot = g_metal.dirtSlots[slot_idx];
+        if (slot.inFlight) {
+            [slot.inFlight waitUntilCompleted];
+            slot.inFlight = nil;
+        }
+    }
+}
+
+void Metal_UploadEntities(const metal_entity_light_t *lights, size_t count)
+{
+    Q_assert(g_metal.initialized);
+    @autoreleasepool {
+        for (int i = 0; i < 2; ++i) {
+            if (g_metal.directSlots[i].inFlight) {
+                [g_metal.directSlots[i].inFlight waitUntilCompleted];
+                g_metal.directSlots[i].inFlight = nil;
+            }
+            if (g_metal.lgSlots[i].inFlight) {
+                [g_metal.lgSlots[i].inFlight waitUntilCompleted];
+                g_metal.lgSlots[i].inFlight = nil;
+            }
+        }
+        if (count == 0) {
+            metal_entity_light_t dummy{};
+            g_metal.entityLightsBuf = [g_metal.device newBufferWithBytes:&dummy
+                                                                  length:sizeof(dummy)
+                                                                 options:MTLResourceStorageModeShared];
+        } else {
+            g_metal.entityLightsBuf = [g_metal.device newBufferWithBytes:lights
+                                                                  length:count * sizeof(metal_entity_light_t)
+                                                                 options:MTLResourceStorageModeShared];
+        }
+    }
+}
+
+void Metal_UploadSuns(const metal_sun_t *suns, size_t count)
+{
+    Q_assert(g_metal.initialized);
+    @autoreleasepool {
+        for (int i = 0; i < 2; ++i) {
+            if (g_metal.directSlots[i].inFlight) {
+                [g_metal.directSlots[i].inFlight waitUntilCompleted];
+                g_metal.directSlots[i].inFlight = nil;
+            }
+            if (g_metal.lgSlots[i].inFlight) {
+                [g_metal.lgSlots[i].inFlight waitUntilCompleted];
+                g_metal.lgSlots[i].inFlight = nil;
+            }
+        }
+        if (count == 0) {
+            metal_sun_t dummy{};
+            g_metal.sunsBuf = [g_metal.device newBufferWithBytes:&dummy
+                                                          length:sizeof(dummy)
+                                                         options:MTLResourceStorageModeShared];
+        } else {
+            g_metal.sunsBuf = [g_metal.device newBufferWithBytes:suns
+                                                          length:count * sizeof(metal_sun_t)
+                                                         options:MTLResourceStorageModeShared];
+        }
+    }
+}
+
+metal_direct_slot_t Metal_AcquireDirectSlot(
+    int slot_idx, size_t min_samples, size_t min_refs, size_t min_tasks, size_t min_outputs)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    Q_assert(g_metal.initialized);
+    @autoreleasepool {
+        MetalDirectSlotState &slot = g_metal.directSlots[slot_idx];
+        if (slot.inFlight) {
+            [slot.inFlight waitUntilCompleted];
+            slot.inFlight = nil;
+        }
+        EnsureBufCap(
+            slot.sampleBuf, slot.sampleCap, std::max<size_t>(min_samples, 1), sizeof(metal_direct_sample_t), 65536);
+        EnsureBufCap(slot.refBuf, slot.refCap, std::max<size_t>(min_refs, 1), sizeof(uint32_t), 262144);
+        EnsureBufCap(slot.taskBuf, slot.taskCap, std::max<size_t>(min_tasks, 1), sizeof(metal_vpl_warp_task_t), 32768);
+        EnsureBufCap(slot.outBuf, slot.outCap, std::max<size_t>(min_outputs, 1), sizeof(metal_direct_out_t), 262144);
+
+        if (slot.dynRecBuf == nil) {
+            slot.dynCap = 262144;
+            slot.dynRecBuf = [g_metal.device newBufferWithLength:slot.dynCap * sizeof(metal_dynstyle_record_t)
+                                                         options:MTLResourceStorageModeShared];
+            slot.dynCountBuf = [g_metal.device newBufferWithLength:sizeof(uint32_t)
+                                                           options:MTLResourceStorageModeShared];
+        }
+        uint32_t *dynCountPtr = static_cast<uint32_t *>(slot.dynCountBuf.contents);
+        *dynCountPtr = 0;
+
+        metal_direct_slot_t out;
+        out.samples = static_cast<metal_direct_sample_t *>(slot.sampleBuf.contents);
+        out.light_refs = static_cast<uint32_t *>(slot.refBuf.contents);
+        out.tasks = static_cast<metal_vpl_warp_task_t *>(slot.taskBuf.contents);
+        out.out_direct = static_cast<metal_direct_out_t *>(slot.outBuf.contents);
+        out.dyn_records = static_cast<metal_dynstyle_record_t *>(slot.dynRecBuf.contents);
+        out.dyn_count = dynCountPtr;
+        out.dyn_capacity = slot.dynCap;
+        return out;
+    }
+}
+
+void Metal_SubmitEntitySlot(int slot_idx, size_t task_count, float gate)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    Q_assert(g_metal.initialized);
+    if (task_count == 0) {
+        return;
+    }
+    @autoreleasepool {
+        MetalDirectSlotState &slot = g_metal.directSlots[slot_idx];
+        Q_assert(slot.inFlight == nil);
+        *static_cast<uint32_t *>(slot.dynCountBuf.contents) = 0;
+
+        id<MTLCommandBuffer> cmd = [g_metal.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        gpu_direct_dispatch_params_t dp{};
+        dp.task_count = static_cast<uint32_t>(task_count);
+        dp.dyn_capacity = slot.dynCap;
+        dp.gate = gate;
+        dp.max_sky_dist = MAX_SKY_DIST;
+
+        id<MTLComputePipelineState> pso = nil;
+        if (g_metal.hasFilterGeom) {
+            pso = EnsureLazyPSO(
+                g_metal.psoEntityFiltered, &g_metal.iftEntityFiltered, @"trace_entity_filtered", true);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setIntersectionFunctionTable:g_metal.iftEntityFiltered atBufferIndex:1];
+            [enc setBuffer:g_metal.entityLightsBuf offset:0 atIndex:2];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.refBuf offset:0 atIndex:4];
+            [enc setBuffer:slot.taskBuf offset:0 atIndex:5];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:6];
+            [enc setBuffer:slot.dynRecBuf offset:0 atIndex:7];
+            [enc setBuffer:slot.dynCountBuf offset:0 atIndex:8];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:9];
+            DeclareFilterResources(enc);
+        } else {
+            pso = EnsureLazyPSO(g_metal.psoEntityOpaque, nullptr, @"trace_entity_opaque", false);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setBuffer:g_metal.entityLightsBuf offset:0 atIndex:1];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:2];
+            [enc setBuffer:slot.refBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.taskBuf offset:0 atIndex:4];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:5];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:6];
+        }
+
+        const NSUInteger tgWidth = std::min<NSUInteger>(128, pso.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(task_count * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        slot.inFlight = cmd;
+    }
+}
+
+void Metal_SubmitSkySlot(int slot_idx, size_t task_count, float gate)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    Q_assert(g_metal.initialized);
+    if (task_count == 0) {
+        return;
+    }
+    @autoreleasepool {
+        MetalDirectSlotState &slot = g_metal.directSlots[slot_idx];
+        Q_assert(slot.inFlight == nil);
+        *static_cast<uint32_t *>(slot.dynCountBuf.contents) = 0;
+
+        id<MTLCommandBuffer> cmd = [g_metal.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        gpu_direct_dispatch_params_t dp{};
+        dp.task_count = static_cast<uint32_t>(task_count);
+        dp.dyn_capacity = slot.dynCap;
+        dp.gate = gate;
+        dp.max_sky_dist = MAX_SKY_DIST;
+
+        id<MTLComputePipelineState> pso = nil;
+        if (g_metal.hasFilterGeom) {
+            pso = EnsureLazyPSO(
+                g_metal.psoSkyNativeFiltered, &g_metal.iftSkyNativeFiltered, @"trace_sky_native_filtered", true);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setIntersectionFunctionTable:g_metal.iftSkyNativeFiltered atBufferIndex:1];
+            [enc setBuffer:g_metal.sunsBuf offset:0 atIndex:2];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.refBuf offset:0 atIndex:4];
+            [enc setBuffer:slot.taskBuf offset:0 atIndex:5];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:6];
+            [enc setBuffer:slot.dynRecBuf offset:0 atIndex:7];
+            [enc setBuffer:slot.dynCountBuf offset:0 atIndex:8];
+            [enc setBuffer:g_metal.skyTexIdsBuf offset:0 atIndex:9];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:10];
+            [enc setBuffer:g_metal.sceneParamsBuf offset:0 atIndex:11];
+            DeclareFilterResources(enc);
+        } else {
+            pso = EnsureLazyPSO(g_metal.psoSkyNativeOpaque, nullptr, @"trace_sky_native_opaque", false);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setBuffer:g_metal.sunsBuf offset:0 atIndex:1];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:2];
+            [enc setBuffer:slot.refBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.taskBuf offset:0 atIndex:4];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:5];
+            [enc setBuffer:g_metal.skyTexIdsBuf offset:0 atIndex:6];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:7];
+            [enc setBuffer:g_metal.sceneParamsBuf offset:0 atIndex:8];
+        }
+
+        const NSUInteger tgWidth = std::min<NSUInteger>(128, pso.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(task_count * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        slot.inFlight = cmd;
+    }
+}
+
+void Metal_WaitDirectSlot(int slot_idx)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    @autoreleasepool {
+        MetalDirectSlotState &slot = g_metal.directSlots[slot_idx];
+        if (slot.inFlight) {
+            [slot.inFlight waitUntilCompleted];
+            slot.inFlight = nil;
+        }
+    }
+}
+
+metal_lg_slot_t Metal_AcquireLgSlot(
+    int slot_idx, size_t min_samples, size_t min_refs, size_t min_tasks, size_t min_outputs)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    Q_assert(g_metal.initialized);
+    @autoreleasepool {
+        MetalLgSlotState &slot = g_metal.lgSlots[slot_idx];
+        if (slot.inFlight) {
+            [slot.inFlight waitUntilCompleted];
+            slot.inFlight = nil;
+        }
+        EnsureBufCap(slot.sampleBuf, slot.sampleCap, std::max<size_t>(min_samples, 1), sizeof(metal_lg_sample_t), 65536);
+        EnsureBufCap(slot.refBuf, slot.refCap, std::max<size_t>(min_refs, 1), sizeof(uint32_t), 262144);
+        EnsureBufCap(slot.taskBuf, slot.taskCap, std::max<size_t>(min_tasks, 1), sizeof(metal_vpl_warp_task_t), 32768);
+        EnsureBufCap(slot.outBuf, slot.outCap, std::max<size_t>(min_outputs, 1), sizeof(metal_lg_out_t), 65536);
+
+        metal_lg_slot_t out;
+        out.samples = static_cast<metal_lg_sample_t *>(slot.sampleBuf.contents);
+        out.light_refs = static_cast<uint32_t *>(slot.refBuf.contents);
+        out.tasks = static_cast<metal_vpl_warp_task_t *>(slot.taskBuf.contents);
+        out.out_lg = static_cast<metal_lg_out_t *>(slot.outBuf.contents);
+        return out;
+    }
+}
+
+void Metal_SubmitLgEntitySlot(int slot_idx, size_t task_count, float gate)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    Q_assert(g_metal.initialized);
+    if (task_count == 0) {
+        return;
+    }
+    @autoreleasepool {
+        MetalLgSlotState &slot = g_metal.lgSlots[slot_idx];
+        Q_assert(slot.inFlight == nil);
+
+        id<MTLCommandBuffer> cmd = [g_metal.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        gpu_direct_dispatch_params_t dp{};
+        dp.task_count = static_cast<uint32_t>(task_count);
+        dp.dyn_capacity = 0;
+        dp.gate = gate;
+        dp.max_sky_dist = MAX_SKY_DIST;
+
+        id<MTLComputePipelineState> pso = nil;
+        if (g_metal.hasFilterGeom) {
+            pso = EnsureLazyPSO(
+                g_metal.psoLgEntityFiltered, &g_metal.iftLgEntityFiltered, @"trace_lg_entity_filtered", true);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setIntersectionFunctionTable:g_metal.iftLgEntityFiltered atBufferIndex:1];
+            [enc setBuffer:g_metal.entityLightsBuf offset:0 atIndex:2];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.refBuf offset:0 atIndex:4];
+            [enc setBuffer:slot.taskBuf offset:0 atIndex:5];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:6];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:7];
+            DeclareFilterResources(enc);
+        } else {
+            pso = EnsureLazyPSO(g_metal.psoLgEntityOpaque, nullptr, @"trace_lg_entity_opaque", false);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setBuffer:g_metal.entityLightsBuf offset:0 atIndex:1];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:2];
+            [enc setBuffer:slot.refBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.taskBuf offset:0 atIndex:4];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:5];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:6];
+        }
+
+        const NSUInteger tgWidth = std::min<NSUInteger>(128, pso.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(task_count * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        slot.inFlight = cmd;
+    }
+}
+
+void Metal_SubmitLgSkySlot(int slot_idx, size_t task_count, float gate)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    Q_assert(g_metal.initialized);
+    if (task_count == 0) {
+        return;
+    }
+    @autoreleasepool {
+        MetalLgSlotState &slot = g_metal.lgSlots[slot_idx];
+        Q_assert(slot.inFlight == nil);
+
+        id<MTLCommandBuffer> cmd = [g_metal.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        gpu_direct_dispatch_params_t dp{};
+        dp.task_count = static_cast<uint32_t>(task_count);
+        dp.dyn_capacity = 0;
+        dp.gate = gate;
+        dp.max_sky_dist = MAX_SKY_DIST;
+
+        id<MTLComputePipelineState> pso = nil;
+        if (g_metal.hasFilterGeom) {
+            pso = EnsureLazyPSO(
+                g_metal.psoLgSkyFiltered, &g_metal.iftLgSkyFiltered, @"trace_lg_sky_filtered", true);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setIntersectionFunctionTable:g_metal.iftLgSkyFiltered atBufferIndex:1];
+            [enc setBuffer:g_metal.sunsBuf offset:0 atIndex:2];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.refBuf offset:0 atIndex:4];
+            [enc setBuffer:slot.taskBuf offset:0 atIndex:5];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:6];
+            [enc setBuffer:g_metal.skyTexIdsBuf offset:0 atIndex:7];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:8];
+            [enc setBuffer:g_metal.sceneParamsBuf offset:0 atIndex:9];
+            DeclareFilterResources(enc);
+        } else {
+            pso = EnsureLazyPSO(g_metal.psoLgSkyOpaque, nullptr, @"trace_lg_sky_opaque", false);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setBuffer:g_metal.sunsBuf offset:0 atIndex:1];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:2];
+            [enc setBuffer:slot.refBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.taskBuf offset:0 atIndex:4];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:5];
+            [enc setBuffer:g_metal.skyTexIdsBuf offset:0 atIndex:6];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:7];
+            [enc setBuffer:g_metal.sceneParamsBuf offset:0 atIndex:8];
+        }
+
+        const NSUInteger tgWidth = std::min<NSUInteger>(128, pso.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(task_count * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        slot.inFlight = cmd;
+    }
+}
+
+void Metal_SubmitLgVplSlot(int slot_idx, size_t task_count, float hotspot_clamp, float surflight_gate, float skydist)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    Q_assert(g_metal.initialized);
+    if (task_count == 0) {
+        return;
+    }
+    @autoreleasepool {
+        MetalLgSlotState &slot = g_metal.lgSlots[slot_idx];
+        Q_assert(slot.inFlight == nil);
+
+        id<MTLCommandBuffer> cmd = [g_metal.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        gpu_vpl_dispatch_params_t vp{};
+        vp.task_count = static_cast<uint32_t>(task_count);
+        vp.hotspot_clamp = hotspot_clamp;
+        vp.surflight_gate = surflight_gate;
+        vp.skydist = skydist;
+
+        id<MTLComputePipelineState> pso = nil;
+        if (g_metal.hasFilterGeom) {
+            pso = EnsureLazyPSO(
+                g_metal.psoLgVplFiltered, &g_metal.iftLgVplFiltered, @"trace_lg_vpl_filtered", true);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setIntersectionFunctionTable:g_metal.iftLgVplFiltered atBufferIndex:1];
+            [enc setBuffer:g_metal.vplBuf offset:0 atIndex:2];
+            [enc setBuffer:g_metal.vplPointsBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:4];
+            [enc setBuffer:slot.refBuf offset:0 atIndex:5];
+            [enc setBuffer:slot.taskBuf offset:0 atIndex:6];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:7];
+            [enc setBytes:&vp length:sizeof(vp) atIndex:8];
+            DeclareFilterResources(enc);
+        } else {
+            pso = EnsureLazyPSO(g_metal.psoLgVplOpaque, nullptr, @"trace_lg_vpl_opaque", false);
+            [enc setComputePipelineState:pso];
+            [enc setAccelerationStructure:g_metal.accel atBufferIndex:0];
+            [enc setBuffer:g_metal.vplBuf offset:0 atIndex:1];
+            [enc setBuffer:g_metal.vplPointsBuf offset:0 atIndex:2];
+            [enc setBuffer:slot.sampleBuf offset:0 atIndex:3];
+            [enc setBuffer:slot.refBuf offset:0 atIndex:4];
+            [enc setBuffer:slot.taskBuf offset:0 atIndex:5];
+            [enc setBuffer:slot.outBuf offset:0 atIndex:6];
+            [enc setBytes:&vp length:sizeof(vp) atIndex:7];
+        }
+
+        const NSUInteger tgWidth = std::min<NSUInteger>(128, pso.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(task_count * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        slot.inFlight = cmd;
+    }
+}
+
+void Metal_WaitLgSlot(int slot_idx)
+{
+    Q_assert(slot_idx == 0 || slot_idx == 1);
+    @autoreleasepool {
+        MetalLgSlotState &slot = g_metal.lgSlots[slot_idx];
         if (slot.inFlight) {
             [slot.inFlight waitUntilCompleted];
             slot.inFlight = nil;

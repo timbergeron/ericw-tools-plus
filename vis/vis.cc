@@ -1,4 +1,5 @@
 #include <vis/vis.hh>
+#include <vis/vis_metal.hh>
 
 #include <vis/leafbits.hh>
 #include <common/log.hh>
@@ -21,6 +22,7 @@
 int numportals;
 int portalleafs; /* leafs (PRT1) or clusters (PRT2) */
 int portalleafs_real; /* real no. of leafs after expanding PRT2 clusters. Not used for Q2. */
+uint32_t leafblocks_padded;
 
 std::vector<visportal_t> portals; // always numportals * 2; front and back
 std::vector<leaf_t> leafs;
@@ -69,158 +71,7 @@ settings::vis_settings vis_options;
 
 fs::path portalfile, statefile, statetmpfile;
 
-/*
-  ==================
-  AllocStackWinding
-
-  Return a pointer to a free fixed winding on the stack
-  The memory is not initialized.
-  ==================
-*/
-viswinding_t *AllocStackWinding(pstack_t &stack)
-{
-    for (size_t i = 0; i < STACK_WINDINGS; i++) {
-        if (!stack.windings_used[i]) {
-            stack.windings_used[i] = true;
-            return &stack.windings[i];
-        }
-    }
-
-    FError("failed");
-}
-
-/*
-  ==================
-  FreeStackWinding
-
-  As long as the winding passed in is local to the stack, free it. Otherwise,
-  do nothing (the winding either belongs to a portal or another stack
-  structure further up the call chain).
-  ==================
-*/
-void FreeStackWinding(viswinding_t *&w, pstack_t &stack)
-{
-    if (w >= stack.windings && w <= &stack.windings[STACK_WINDINGS]) {
-        size_t i = w - stack.windings;
-        if (!stack.windings_used[i])
-            FError("winding already freed");
-        stack.windings_used[i] = false;
-        w = nullptr;
-    }
-}
-
-/*
-  ==================
-  ClipStackWinding
-
-  Clips the winding to the plane, returning the new winding on the positive
-  side. Frees the input winding (if on stack). If the resulting winding would
-  have too many points, the clip operation is aborted and the original winding
-  is returned.
-  ==================
-*/
-viswinding_t *ClipStackWinding(visstats_t &stats, viswinding_t *in, pstack_t &stack, const qplane3d &split)
-{
-    double dists[MAX_WINDING + 1];
-    int sides[MAX_WINDING + 1];
-    size_t i;
-
-    /* Fast test first */
-    double dot = split.distance_to(in->origin);
-    if (dot < -in->radius) {
-        FreeStackWinding(in, stack);
-        return nullptr;
-    } else if (dot > in->radius) {
-        return in;
-    }
-
-    if (in->size() > MAX_WINDING)
-        FError("in->numpoints > MAX_WINDING ({} > {})", in->size(), MAX_WINDING);
-
-    int counts[3] = {0, 0, 0};
-
-    /* determine sides for each point */
-    for (i = 0; i < in->size(); i++) {
-        dot = split.distance_to((*in)[i]);
-        dists[i] = dot;
-        if (dot > VIS_ON_EPSILON)
-            sides[i] = SIDE_FRONT;
-        else if (dot < -VIS_ON_EPSILON)
-            sides[i] = SIDE_BACK;
-        else {
-            sides[i] = SIDE_ON;
-        }
-        counts[sides[i]]++;
-    }
-    sides[i] = sides[0];
-    dists[i] = dists[0];
-
-    // ericw -- coplanar portals: return without clipping. Otherwise when two portals are less than ON_EPSILON apart,
-    // one will get fully clipped away and we can't see through it causing
-    // https://github.com/ericwa/ericw-tools/issues/261
-    if (counts[SIDE_ON] == in->size()) {
-        return in;
-    }
-
-    if (!counts[0]) {
-        FreeStackWinding(in, stack);
-        return nullptr;
-    }
-    if (!counts[1])
-        return in;
-
-    auto *neww = AllocStackWinding(stack);
-    neww->numpoints = 0;
-    neww->origin = in->origin;
-    neww->radius = in->radius;
-
-    for (i = 0; i < in->size(); i++) {
-        const qvec3d &p1 = (*in)[i];
-
-        if (sides[i] == SIDE_ON) {
-            if (neww->size() == MAX_WINDING_FIXED)
-                goto noclip;
-            neww->push_back(p1);
-            continue;
-        }
-
-        if (sides[i] == SIDE_FRONT) {
-            if (neww->size() == MAX_WINDING_FIXED)
-                goto noclip;
-            neww->push_back(p1);
-        }
-
-        if (sides[i + 1] == SIDE_ON || sides[i + 1] == sides[i])
-            continue;
-
-        /* generate a split point */
-        const qvec3d &p2 = (*in)[(i + 1) % in->size()];
-        qvec3d mid;
-        double fraction = dists[i] / (dists[i] - dists[i + 1]);
-        for (size_t j = 0; j < 3; j++) {
-            /* avoid round off error when possible */
-            if (split.normal[j] == 1)
-                mid[j] = split.dist;
-            else if (split.normal[j] == -1)
-                mid[j] = -split.dist;
-            else
-                mid[j] = p1[j] + fraction * (p2[j] - p1[j]);
-        }
-
-        if (neww->size() == MAX_WINDING_FIXED)
-            goto noclip;
-
-        neww->push_back(mid);
-    }
-
-    FreeStackWinding(in, stack);
-    return neww;
-
-noclip:
-    FreeStackWinding(neww, stack);
-    stats.c_noclip++;
-    return in;
-}
+// AllocStackWinding, FreeStackWinding, ClipStackWinding are inlined in <vis/vis.hh>
 
 //============================================================================
 
@@ -228,6 +79,86 @@ noclip:
 
 static std::mutex portal_mutex;
 static std::atomic_int64_t portalIndex;
+
+// O(1) bucketed priority queue for GetNextPortal / UpdateMightsee
+namespace
+{
+constexpr int32_t PQ_NONE = -1;
+std::vector<int32_t> pq_bucket_head;
+std::vector<int32_t> pq_prev;
+std::vector<int32_t> pq_next;
+std::vector<int32_t> pq_bucket;
+int32_t pq_min_bucket = 0;
+
+void PqInsert(int32_t pid, int32_t b)
+{
+    if (b < 0)
+        b = 0;
+    if (static_cast<size_t>(b) >= pq_bucket_head.size()) {
+        pq_bucket_head.resize(static_cast<size_t>(b) + 1, PQ_NONE);
+    }
+    const int32_t old_head = pq_bucket_head[b];
+    pq_prev[pid] = PQ_NONE;
+    pq_next[pid] = old_head;
+    pq_bucket[pid] = b;
+    if (old_head != PQ_NONE) {
+        pq_prev[old_head] = pid;
+    }
+    pq_bucket_head[b] = pid;
+    if (b < pq_min_bucket) {
+        pq_min_bucket = b;
+    }
+}
+
+void PqRemove(int32_t pid)
+{
+    const int32_t b = pq_bucket[pid];
+    if (b == PQ_NONE) {
+        return;
+    }
+    const int32_t pr = pq_prev[pid];
+    const int32_t nx = pq_next[pid];
+    if (pr != PQ_NONE) {
+        pq_next[pr] = nx;
+    } else {
+        pq_bucket_head[b] = nx;
+    }
+    if (nx != PQ_NONE) {
+        pq_prev[nx] = pr;
+    }
+    pq_prev[pid] = PQ_NONE;
+    pq_next[pid] = PQ_NONE;
+    pq_bucket[pid] = PQ_NONE;
+}
+
+void PqInit()
+{
+    const size_t n = portals.size();
+    pq_bucket_head.assign(static_cast<size_t>(portalleafs) + 2, PQ_NONE);
+    pq_prev.assign(n, PQ_NONE);
+    pq_next.assign(n, PQ_NONE);
+    pq_bucket.assign(n, PQ_NONE);
+    pq_min_bucket = static_cast<int32_t>(pq_bucket_head.size());
+    // Insert in reverse so head pops lowest portal index first on ties
+    for (int32_t i = static_cast<int32_t>(n) - 1; i >= 0; --i) {
+        if (portals[i].status == pstat_none) {
+            PqInsert(i, portals[i].nummightsee);
+        }
+    }
+}
+
+void PqReset()
+{
+    pq_bucket_head.clear();
+    pq_prev.clear();
+    pq_next.clear();
+    pq_bucket.clear();
+    pq_min_bucket = 0;
+}
+} // namespace
+
+qtime_point starttime, endtime, statetime;
+static duration stateinterval;
 
 /*
   =============
@@ -241,18 +172,24 @@ static std::atomic_int64_t portalIndex;
 visportal_t *GetNextPortal()
 {
     visportal_t *ret = nullptr;
-    uint32_t min = INT_MAX;
 
     portal_mutex.lock();
 
-    for (auto &p : portals) {
-        if (p.nummightsee < min && p.status == pstat_none) {
-            min = p.nummightsee;
-            ret = &p;
-        }
+    /* Save state if sufficient time has elapsed */
+    const auto now = I_FloatTime();
+    if (now > statetime + stateinterval) {
+        statetime = now;
+        SaveVisState();
     }
 
-    if (ret) {
+    const int32_t nb = static_cast<int32_t>(pq_bucket_head.size());
+    while (pq_min_bucket < nb && pq_bucket_head[pq_min_bucket] == PQ_NONE) {
+        ++pq_min_bucket;
+    }
+    if (pq_min_bucket < nb) {
+        const int32_t pid = pq_bucket_head[pq_min_bucket];
+        PqRemove(pid);
+        ret = &portals[pid];
         ret->status = pstat_working;
     }
 
@@ -273,16 +210,18 @@ visportal_t *GetNextPortal()
   Called with the lock held.
   =============
 */
-static void UpdateMightsee(visstats_t &stats, const leaf_t &source, const leaf_t &dest)
+static void UpdateMightsee(visstats_t &stats, const leaf_t &source, size_t dest_leafnum)
 {
-    size_t leafnum = &dest - leafs.data();
     for (visportal_t *p : source.portals) {
         if (p->status != pstat_none) {
             continue;
         }
-        if (p->mightsee[leafnum]) {
-            p->mightsee[leafnum] = false;
+        if (p->mightsee[dest_leafnum]) {
+            p->mightsee[dest_leafnum] = false;
             p->nummightsee--;
+            const int32_t pid = static_cast<int32_t>(p - portals.data());
+            PqRemove(pid);
+            PqInsert(pid, p->nummightsee);
             stats.c_mightseeupdate++;
         }
     }
@@ -294,67 +233,55 @@ static void UpdateMightsee(visstats_t &stats, const leaf_t &source, const leaf_t
 
   Mark the portal completed and propogate new vis information across
   to the complementry portals.
-
-  Called with the lock held.
   =============
 */
 static void PortalCompleted(visstats_t &stats, visportal_t *completed)
 {
+    const size_t completed_idx = static_cast<size_t>(completed - portals.data());
+    const size_t src_leafnum = static_cast<size_t>(portals[completed_idx ^ 1].leaf);
+    const leaf_t &srcleaf = leafs[src_leafnum];
+    const uint64_t *might = completed->mightsee.data();
+    const uint64_t *vis = completed->visbits.data();
+    const size_t numblocks = completed->mightsee.num_blocks();
+
     portal_mutex.lock();
 
     completed->status = pstat_done;
 
     /*
-     * For each portal on the leaf, check the leafs we eliminated from
-     * mightsee during the full vis so far.
+     * Only bits eliminated by `completed` itself (might & ~vis) can have just dropped
+     * out of srcleaf's union visibility.
      */
-    const leaf_t &myleaf = leafs[completed->leaf];
-    for (int i = 0; i < myleaf.portals.size(); i++) {
-        const visportal_t *p = myleaf.portals[i];
-        if (p->status != pstat_done)
+    const size_t deg = srcleaf.portals.size();
+    for (size_t j = 0; j < numblocks; j++) {
+        uint64_t changed = might[j] & ~vis[j];
+        if (!changed)
             continue;
 
-        auto might = p->mightsee.data();
-        auto vis = p->visbits.data();
-        int numblocks = (portalleafs + leafbits_t::mask) >> leafbits_t::shift;
-        for (int j = 0; j < numblocks; j++) {
-            uint32_t changed = might[j] & ~vis[j];
-            if (!changed)
+        for (size_t k = 0; k < deg; k++) {
+            const visportal_t *p2 = srcleaf.portals[k];
+            if (p2 == completed)
                 continue;
+            if (p2->status == pstat_done)
+                changed &= ~p2->visbits.data()[j];
+            else
+                changed &= ~p2->mightsee.data()[j];
+            if (!changed)
+                break;
+        }
 
-            /*
-             * If any of these changed bits are still visible from another
-             * portal, we can't update yet.
-             */
-            for (int k = 0; k < myleaf.portals.size(); k++) {
-                if (k == i)
-                    continue;
-                const visportal_t *p2 = myleaf.portals[k];
-                if (p2->status == pstat_done)
-                    changed &= ~p2->visbits.data()[j];
-                else
-                    changed &= ~p2->mightsee.data()[j];
-                if (!changed)
-                    break;
-            }
-
-            /*
-             * Update mightsee for any of the changed bits that survived
-             */
-            while (changed) {
-                int bit = std::countr_zero(changed);
-                changed &= ~nth_bit(bit);
-                int leafnum = (j << leafbits_t::shift) + bit;
-                UpdateMightsee(stats, leafs[leafnum], myleaf);
+        while (changed) {
+            const int bit = std::countr_zero(changed);
+            changed &= (changed - 1);
+            const size_t leafnum = (j << leafbits_t::shift) + static_cast<size_t>(bit);
+            if (leafnum != src_leafnum) {
+                UpdateMightsee(stats, leafs[leafnum], src_leafnum);
             }
         }
     }
 
     portal_mutex.unlock();
 }
-
-qtime_point starttime, endtime, statetime;
-static duration stateinterval;
 
 /*
   ==============
@@ -363,15 +290,6 @@ static duration stateinterval;
 */
 static visstats_t LeafThread()
 {
-    portal_mutex.lock();
-    /* Save state if sufficient time has elapsed */
-    auto now = I_FloatTime();
-    if (now > statetime + stateinterval) {
-        statetime = now;
-        SaveVisState();
-    }
-    portal_mutex.unlock();
-
     visportal_t *p = GetNextPortal();
     if (!p)
         return {};
@@ -513,11 +431,14 @@ visstats_t CalcPortalVis(const mbsp_t *bsp)
     }
 
     portalIndex = startcount;
+    PqInit();
 
     std::vector<visstats_t> stats_perportal;
     stats_perportal.resize(numportals * 2);
 
     logging::parallel_for(startcount, numportals * 2, [&](size_t i) { stats_perportal[i] = LeafThread(); });
+
+    PqReset();
 
     const visstats_t stats = std::accumulate(stats_perportal.begin(), stats_perportal.end(), visstats_t{});
 
@@ -541,6 +462,12 @@ visstats_t CalcVis(mbsp_t *bsp)
 {
     if (LoadVisState()) {
         logging::print("Loaded previous state. Resuming progress...\n");
+    } else if (vis_options.gpu.value()) {
+        logging::print("Calculating Base & 2-Hop Passage Vis (Metal GPU):\n");
+        if (!VisMetal_BaseAndPassageVis()) {
+            logging::print("Calculating Base Vis (CPU fallback):\n");
+            BasePortalVis();
+        }
     } else {
         logging::print("Calculating Base Vis:\n");
         BasePortalVis();
@@ -548,6 +475,7 @@ visstats_t CalcVis(mbsp_t *bsp)
 
     logging::print("Calculating Full Vis:\n");
     auto stats = CalcPortalVis(bsp);
+    VisMetal_Reset();
 
     //
     // assemble the leaf vis lists by oring and compressing the portal lists
@@ -609,6 +537,10 @@ static void LoadPortals(const fs::path &name, mbsp_t *bsp)
 
     leafbytes = ((portalleafs + 63) & ~63) >> 3;
     leaflongs = leafbytes / sizeof(long);
+    {
+        const size_t raw_blocks = (static_cast<size_t>(portalleafs) + leafbits_t::mask) >> leafbits_t::shift;
+        leafblocks_padded = static_cast<uint32_t>((raw_blocks + 1u) & ~size_t(1u));
+    }
     if (bsp->loadversion->game->has_cluster_support) {
         // not used in Q2
         leafbytes_real = 0;
@@ -648,6 +580,7 @@ static void LoadPortals(const fs::path &name, mbsp_t *bsp)
 
             p.plane = -plane;
             p.leaf = sourceportal.leafnums[1];
+            leafs[p.leaf].incoming_portals.push_back(static_cast<uint32_t>(dest_portal_it - portals.begin()));
             dest_portal_it++;
         }
 
@@ -663,6 +596,7 @@ static void LoadPortals(const fs::path &name, mbsp_t *bsp)
 
             p.plane = plane;
             p.leaf = sourceportal.leafnums[0];
+            leafs[p.leaf].incoming_portals.push_back(static_cast<uint32_t>(dest_portal_it - portals.begin()));
             dest_portal_it++;
         }
     }
@@ -696,6 +630,9 @@ void vis_reset()
     leafbytes = 0;
     leaflongs = 0;
     leafbytes_real = 0;
+    leafblocks_padded = 0;
+    PqReset();
+    VisMetal_Reset();
 
     vis_options.reset();
 

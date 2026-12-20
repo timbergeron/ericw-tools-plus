@@ -510,7 +510,7 @@ light_settings::light_settings()
       lightgrid_format{this, "lightgrid_format", lightgrid_format_t::OCTREE,
           {{"octree", lightgrid_format_t::OCTREE}, {"lightgrids", lightgrid_format_t::LIGHTGRIDS}}, &experimental_group,
           "lightgrid BSPX lump to use"},
-      gpu{this, "gpu", false, &experimental_group,
+      gpu{this, "gpu", std::getenv("LIGHT_FORCE_GPU") != nullptr, &experimental_group,
           "use Metal GPU wavefront raytracing backend (macOS / Apple Silicon) when available"},
 
       dirtdebug{this, {"dirtdebug", "debugdirt"},

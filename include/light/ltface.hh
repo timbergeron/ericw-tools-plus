@@ -103,4 +103,6 @@ struct lightgrid_samples_t
 };
 
 lightgrid_samples_t CalcLightgridAtPoint(const mbsp_t *bsp, const qvec3f &world_point);
+void CalcLightgrid_GPU(const mbsp_t *bsp, const std::vector<qvec3f> &points,
+    const std::vector<uint32_t> &grid_indices, std::vector<lightgrid_samples_t> &grid_result);
 void ResetLtFace();

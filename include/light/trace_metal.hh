@@ -131,6 +131,107 @@ struct metal_vpl_slot_t
     metal_vpl_out_t *out_colors = nullptr;
 };
 
+// GPU-native Dirt (ambient occlusion) structures
+struct alignas(16) metal_dirt_sample_t
+{
+    float px, py, pz;
+    uint32_t self_model_idx;
+    float nx, ny, nz, _pad;
+};
+static_assert(sizeof(metal_dirt_sample_t) == 32);
+
+struct metal_dirt_slot_t
+{
+    metal_dirt_sample_t *samples = nullptr;
+    float *out_occlusion = nullptr;
+};
+
+// GPU-native Direct Lighting (Entity + Sky) structures
+struct alignas(16) metal_entity_light_t
+{
+    float ox, oy, oz, light_val;
+    float falloff, scale_atten, anglescale, inv_spot_range;
+    float col_r, col_g, col_b, spotfalloff;
+    float spot_x, spot_y, spot_z, spotfalloff2;
+    float dirt_scale, dirt_gain, dirt_on_r, dirt_off_r;
+    uint32_t formula;
+    uint32_t flags; // bit0=spot, bit1=bleed, bit2=dirt1, bit3=dirt2, bit4=dirt_rad, bit5=is_style0
+    int32_t style;
+    uint32_t _pad;
+};
+static_assert(sizeof(metal_entity_light_t) == 96);
+
+struct alignas(16) metal_sun_t
+{
+    float dx, dy, dz, sunlight;
+    float col_r, col_g, col_b, anglescale;
+    uint32_t expected_sky_tex_id;
+    uint32_t flags; // bit0=use_dirt, bit1=is_style0
+    int32_t style;
+    uint32_t _pad;
+};
+static_assert(sizeof(metal_sun_t) == 48);
+
+struct alignas(16) metal_direct_sample_t
+{
+    float px, py, pz;
+    uint32_t meta; // bits 0..29 = self_model_idx, bit 30 = twosided, bit 31 = nodirt
+    float nx, ny, nz, dirtscale_default;
+    float occlusion, _p0, _p1, _p2;
+};
+static_assert(sizeof(metal_direct_sample_t) == 48);
+
+struct alignas(16) metal_direct_out_t
+{
+    float r, g, b, hit_flag;
+    float dx, dy, dz, _pad;
+};
+static_assert(sizeof(metal_direct_out_t) == 32);
+
+struct alignas(16) metal_dynstyle_record_t
+{
+    uint32_t task_idx;
+    uint32_t lane;
+    int32_t dynamic_style;
+    uint32_t _pad0;
+    float r, g, b, _pad1;
+    float dx, dy, dz, _pad2;
+};
+static_assert(sizeof(metal_dynstyle_record_t) == 48);
+
+struct metal_direct_slot_t
+{
+    metal_direct_sample_t *samples = nullptr;
+    uint32_t *light_refs = nullptr;
+    metal_vpl_warp_task_t *tasks = nullptr;
+    metal_direct_out_t *out_direct = nullptr;
+    metal_dynstyle_record_t *dyn_records = nullptr;
+    uint32_t *dyn_count = nullptr;
+    uint32_t dyn_capacity = 0;
+};
+
+// GPU-native Directional LightGrid structures
+struct alignas(16) metal_lg_sample_t
+{
+    float px, py, pz, _pad;
+};
+static_assert(sizeof(metal_lg_sample_t) == 16);
+
+struct alignas(16) metal_lg_out_t
+{
+    float c[6][4]; // 6 cube sides (+X,-X,+Y,-Y,+Z,-Z) rgb + pad
+    float undir_r, undir_g, undir_b, hit_flag;
+};
+static_assert(sizeof(metal_lg_out_t) == 112);
+
+struct metal_lg_slot_t
+{
+    metal_lg_sample_t *samples = nullptr;
+    uint32_t *light_refs = nullptr;
+    metal_vpl_warp_task_t *tasks = nullptr;
+    metal_lg_out_t *out_lg = nullptr;
+};
+
 #ifdef HAVE_METAL
 
 bool Metal_IsAvailable();
@@ -153,6 +254,26 @@ void Metal_SubmitVplSlot(
     int slot_idx, size_t task_count, float hotspot_clamp, float surflight_gate, float skydist);
 void Metal_WaitVplSlot(int slot_idx);
 
+void Metal_UploadDirtVectors(const qvec3f *vecs, size_t count);
+metal_dirt_slot_t Metal_AcquireDirtSlot(int slot_idx, size_t min_samples);
+void Metal_SubmitDirtSlot(int slot_idx, size_t sample_count, uint32_t num_vecs, float dirtdepth);
+void Metal_WaitDirtSlot(int slot_idx);
+
+void Metal_UploadEntities(const metal_entity_light_t *lights, size_t count);
+void Metal_UploadSuns(const metal_sun_t *suns, size_t count);
+metal_direct_slot_t Metal_AcquireDirectSlot(
+    int slot_idx, size_t min_samples, size_t min_refs, size_t min_tasks, size_t min_outputs);
+void Metal_SubmitEntitySlot(int slot_idx, size_t task_count, float gate);
+void Metal_SubmitSkySlot(int slot_idx, size_t task_count, float gate);
+void Metal_WaitDirectSlot(int slot_idx);
+
+metal_lg_slot_t Metal_AcquireLgSlot(
+    int slot_idx, size_t min_samples, size_t min_refs, size_t min_tasks, size_t min_outputs);
+void Metal_SubmitLgEntitySlot(int slot_idx, size_t task_count, float gate);
+void Metal_SubmitLgSkySlot(int slot_idx, size_t task_count, float gate);
+void Metal_SubmitLgVplSlot(int slot_idx, size_t task_count, float hotspot_clamp, float surflight_gate, float skydist);
+void Metal_WaitLgSlot(int slot_idx);
+
 #else
 
 inline bool Metal_IsAvailable() { return false; }
@@ -172,5 +293,20 @@ inline void Metal_UploadVpls(const metal_vpl_t *, size_t, const metal_vpl_point_
 inline metal_vpl_slot_t Metal_AcquireVplSlot(int, size_t, size_t, size_t, size_t) { return {}; }
 inline void Metal_SubmitVplSlot(int, size_t, float, float, float) {}
 inline void Metal_WaitVplSlot(int) {}
+inline void Metal_UploadDirtVectors(const qvec3f *, size_t) {}
+inline metal_dirt_slot_t Metal_AcquireDirtSlot(int, size_t) { return {}; }
+inline void Metal_SubmitDirtSlot(int, size_t, uint32_t, float) {}
+inline void Metal_WaitDirtSlot(int) {}
+inline void Metal_UploadEntities(const metal_entity_light_t *, size_t) {}
+inline void Metal_UploadSuns(const metal_sun_t *, size_t) {}
+inline metal_direct_slot_t Metal_AcquireDirectSlot(int, size_t, size_t, size_t, size_t) { return {}; }
+inline void Metal_SubmitEntitySlot(int, size_t, float) {}
+inline void Metal_SubmitSkySlot(int, size_t, float) {}
+inline void Metal_WaitDirectSlot(int) {}
+inline metal_lg_slot_t Metal_AcquireLgSlot(int, size_t, size_t, size_t, size_t) { return {}; }
+inline void Metal_SubmitLgEntitySlot(int, size_t, float) {}
+inline void Metal_SubmitLgSkySlot(int, size_t, float) {}
+inline void Metal_SubmitLgVplSlot(int, size_t, float, float, float) {}
+inline void Metal_WaitLgSlot(int) {}
 
 #endif

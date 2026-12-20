@@ -151,6 +151,7 @@ inline float viswinding_t::distFromPortal(visportal_t &p)
 struct leaf_t
 {
     std::vector<visportal_t *> portals;
+    std::vector<uint32_t> incoming_portals; // sorted portal indices i where portals[i].leaf == this leaf
 };
 
 constexpr size_t MAX_SEPARATORS = MAX_WINDING;
@@ -165,9 +166,12 @@ struct pstack_t
     viswinding_t windings[STACK_WINDINGS]; // Fixed size windings
     bool windings_used[STACK_WINDINGS];
     qplane3d portalplane;
-    leafbits_t *mightsee; // bit string
+    uint64_t *mightsee; // 64-bit aligned bitstring (head -> portal->mightsee, deeper -> thread slab)
+    uint32_t might_first_word;
+    uint32_t might_end_word;
     qplane3d separators[2][MAX_SEPARATORS]; /* Separator cache */
     int numseparators[2];
+    bool separators_cached[2];
     char did_targetchecks;
     unsigned num_expected_targetchecks;
 };
@@ -207,9 +211,140 @@ struct visstats_t
     }
 };
 
-viswinding_t *AllocStackWinding(pstack_t &stack);
-void FreeStackWinding(viswinding_t *&w, pstack_t &stack);
-viswinding_t *ClipStackWinding(visstats_t &stats, viswinding_t *in, pstack_t &stack, const qplane3d &split);
+inline viswinding_t *AllocStackWinding(pstack_t &stack)
+{
+    for (size_t i = 0; i < STACK_WINDINGS; i++) {
+        if (!stack.windings_used[i]) {
+            stack.windings_used[i] = true;
+            return &stack.windings[i];
+        }
+    }
+
+    FError("failed");
+}
+
+inline void FreeStackWinding(viswinding_t *&w, pstack_t &stack)
+{
+    if (w >= stack.windings && w < &stack.windings[STACK_WINDINGS]) {
+        size_t i = w - stack.windings;
+        if (!stack.windings_used[i])
+            FError("winding already freed");
+        stack.windings_used[i] = false;
+        w = nullptr;
+    }
+}
+
+inline viswinding_t *ClipStackWinding(visstats_t &stats, viswinding_t *in, pstack_t &stack, const qplane3d &split)
+{
+    /* Fast bounding-sphere test first (handles the majority of calls in ~3 ns) */
+    double dot = split.distance_to(in->origin);
+    if (dot < -in->radius) {
+        FreeStackWinding(in, stack);
+        return nullptr;
+    } else if (dot > in->radius) {
+        return in;
+    }
+
+    const size_t n = in->size();
+    if (n > MAX_WINDING)
+        FError("in->numpoints > MAX_WINDING ({} > {})", n, MAX_WINDING);
+
+    double dists[MAX_WINDING + 1];
+    uint8_t sides[MAX_WINDING + 1];
+    int counts[3] = {0, 0, 0};
+
+    for (size_t i = 0; i < n; i++) {
+        dot = split.distance_to((*in)[i]);
+        dists[i] = dot;
+        uint8_t s;
+        if (dot > VIS_ON_EPSILON)
+            s = SIDE_FRONT;
+        else if (dot < -VIS_ON_EPSILON)
+            s = SIDE_BACK;
+        else
+            s = SIDE_ON;
+        sides[i] = s;
+        counts[s]++;
+    }
+    sides[n] = sides[0];
+    dists[n] = dists[0];
+
+    // ericw -- coplanar portals: return without clipping.
+    if (counts[SIDE_ON] == static_cast<int>(n)) {
+        return in;
+    }
+
+    if (!counts[SIDE_FRONT]) {
+        FreeStackWinding(in, stack);
+        return nullptr;
+    }
+    if (!counts[SIDE_BACK])
+        return in;
+
+    auto *neww = AllocStackWinding(stack);
+    neww->numpoints = 0;
+    neww->origin = in->origin;
+    neww->radius = in->radius;
+
+    // Check once whether plane is axis-aligned to avoid 3 branches per vertex
+    const bool axis_aligned =
+        (split.normal[0] == 1.0 || split.normal[0] == -1.0 || split.normal[1] == 1.0 || split.normal[1] == -1.0 ||
+            split.normal[2] == 1.0 || split.normal[2] == -1.0);
+
+    for (size_t i = 0; i < n; i++) {
+        const qvec3d &p1 = (*in)[i];
+        const uint8_t si = sides[i];
+
+        if (si == SIDE_ON) {
+            if (neww->size() == MAX_WINDING_FIXED)
+                goto noclip;
+            neww->push_back(p1);
+            continue;
+        }
+
+        if (si == SIDE_FRONT) {
+            if (neww->size() == MAX_WINDING_FIXED)
+                goto noclip;
+            neww->push_back(p1);
+        }
+
+        const uint8_t snext = sides[i + 1];
+        if (snext == SIDE_ON || snext == si)
+            continue;
+
+        /* generate a split point */
+        const qvec3d &p2 = (*in)[(i + 1 == n) ? 0 : (i + 1)];
+        const double fraction = dists[i] / (dists[i] - dists[i + 1]);
+        qvec3d mid;
+        if (!axis_aligned) {
+            mid[0] = p1[0] + fraction * (p2[0] - p1[0]);
+            mid[1] = p1[1] + fraction * (p2[1] - p1[1]);
+            mid[2] = p1[2] + fraction * (p2[2] - p1[2]);
+        } else {
+            for (size_t j = 0; j < 3; j++) {
+                if (split.normal[j] == 1.0)
+                    mid[j] = split.dist;
+                else if (split.normal[j] == -1.0)
+                    mid[j] = -split.dist;
+                else
+                    mid[j] = p1[j] + fraction * (p2[j] - p1[j]);
+            }
+        }
+
+        if (neww->size() == MAX_WINDING_FIXED)
+            goto noclip;
+
+        neww->push_back(mid);
+    }
+
+    FreeStackWinding(in, stack);
+    return neww;
+
+noclip:
+    FreeStackWinding(neww, stack);
+    stats.c_noclip++;
+    return in;
+}
 
 struct threaddata_t
 {
@@ -224,6 +359,7 @@ struct threaddata_t
 extern int numportals;
 extern int portalleafs;
 extern int portalleafs_real;
+extern uint32_t leafblocks_padded;
 
 extern std::vector<visportal_t> portals; // always numportals * 2; front and back
 extern std::vector<leaf_t> leafs;
@@ -266,6 +402,7 @@ class vis_settings : public common_settings
 {
 public:
     setting_bool fast{this, "fast", false, &performance_group, "run very simple & fast vis procedure"};
+    setting_bool gpu{this, "gpu", false, &performance_group, "use Metal GPU acceleration for visibility (macOS)"};
     setting_int32 level{this, "level", 4, 0, 4, &vis_advanced_group, "number of iterations for tests"};
     setting_bool noambientsky{this, "noambientsky", false, &vis_output_group, "don't output ambient sky sounds"};
     setting_bool noambientwater{this, "noambientwater", false, &vis_output_group, "don't output ambient water sounds"};

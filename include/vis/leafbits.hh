@@ -21,91 +21,164 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <common/cmdlib.hh>
 #include <common/bitflags.hh>
 
 class leafbits_t
 {
     size_t _size = 0;
-    std::unique_ptr<uint32_t[]> bits{};
+    size_t _blocks = 0; // padded to even count (128-bit aligned for NEON/SIMD)
+    uint64_t *bits = nullptr;
 
-    constexpr size_t block_size() const { return (_size + mask) >> shift; }
-    inline std::unique_ptr<uint32_t[]> allocate() { return std::make_unique<uint32_t[]>(block_size()); }
-    constexpr size_t byte_size() const { return block_size() * sizeof(*bits.get()); }
+    static constexpr size_t padded_blocks(size_t n)
+    {
+        const size_t raw = (n + mask) >> shift;
+        return (raw + 1u) & ~size_t(1u); // always even for safe 128-bit SIMD loads
+    }
+
+    static inline uint64_t *allocate_blocks(size_t blocks)
+    {
+        if (blocks == 0) {
+            return nullptr;
+        }
+        void *p = ::operator new(blocks * sizeof(uint64_t), std::align_val_t{16});
+        memset(p, 0, blocks * sizeof(uint64_t));
+        return static_cast<uint64_t *>(p);
+    }
+
+    static inline void free_blocks(uint64_t *p) noexcept
+    {
+        if (p) {
+            ::operator delete(p, std::align_val_t{16});
+        }
+    }
+
+    constexpr size_t byte_size() const { return _blocks * sizeof(uint64_t); }
 
 public:
-    static constexpr size_t shift = 5;
-    static constexpr size_t mask = (sizeof(uint32_t) << 3) - 1UL;
+    static constexpr size_t shift = 6;
+    static constexpr size_t mask = (sizeof(uint64_t) << 3) - 1UL;
 
     leafbits_t() = default;
 
     inline leafbits_t(size_t size)
         : _size(size),
-          bits(allocate())
+          _blocks(padded_blocks(size)),
+          bits(allocate_blocks(_blocks))
     {
     }
 
+    inline ~leafbits_t() { free_blocks(bits); }
+
     inline leafbits_t(const leafbits_t &copy)
-        : leafbits_t(copy._size)
+        : _size(copy._size),
+          _blocks(copy._blocks),
+          bits(allocate_blocks(copy._blocks))
     {
-        memcpy(bits.get(), copy.bits.get(), byte_size());
+        if (bits && copy.bits) {
+            memcpy(bits, copy.bits, byte_size());
+        }
     }
 
     inline leafbits_t(leafbits_t &&move) noexcept
         : _size(move._size),
-          bits(std::move(move.bits))
+          _blocks(move._blocks),
+          bits(move.bits)
     {
         move._size = 0;
+        move._blocks = 0;
+        move.bits = nullptr;
     }
 
     inline leafbits_t &operator=(leafbits_t &&move) noexcept
     {
-        _size = move._size;
-        bits = std::move(move.bits);
-
-        move._size = 0;
-
+        if (this != &move) {
+            free_blocks(bits);
+            _size = move._size;
+            _blocks = move._blocks;
+            bits = move.bits;
+            move._size = 0;
+            move._blocks = 0;
+            move.bits = nullptr;
+        }
         return *this;
     }
 
     inline leafbits_t &operator=(const leafbits_t &copy)
     {
-        resize(copy._size);
-        memcpy(bits.get(), copy.bits.get(), byte_size());
+        if (this == &copy) {
+            return *this;
+        }
+        if (_blocks != copy._blocks) {
+            free_blocks(bits);
+            _blocks = copy._blocks;
+            bits = allocate_blocks(_blocks);
+        }
+        _size = copy._size;
+        if (bits && copy.bits) {
+            memcpy(bits, copy.bits, byte_size());
+        }
         return *this;
     }
 
     constexpr size_t size() const { return _size; }
+    constexpr size_t num_blocks() const { return (_size + mask) >> shift; }
+    constexpr size_t padded_num_blocks() const { return _blocks; }
 
     // this clears existing bit data!
-    inline void resize(size_t new_size) { *this = leafbits_t(new_size); }
+    inline void resize(size_t new_size)
+    {
+        const size_t nb = padded_blocks(new_size);
+        if (nb == _blocks && bits) {
+            _size = new_size;
+            clear();
+        } else {
+            free_blocks(bits);
+            _size = new_size;
+            _blocks = nb;
+            bits = allocate_blocks(nb);
+        }
+    }
 
-    inline void clear() { memset(bits.get(), 0, byte_size()); }
-    inline void setall() { memset(bits.get(), 0xff, byte_size()); }
+    inline void clear()
+    {
+        if (bits) {
+            memset(bits, 0, byte_size());
+        }
+    }
 
-    inline uint32_t *data() { return bits.get(); }
-    inline const uint32_t *data() const { return bits.get(); }
+    inline void setall()
+    {
+        if (bits) {
+            memset(bits, 0xff, byte_size());
+        }
+    }
 
-    inline bool operator[](size_t index) const { return !!(bits[index >> shift] & nth_bit(index & mask)); }
+    inline uint64_t *data() { return bits; }
+    inline const uint64_t *data() const { return bits; }
+
+    inline bool operator[](size_t index) const { return (bits[index >> shift] & (uint64_t(1) << (index & mask))) != 0; }
 
     struct reference
     {
-        std::unique_ptr<uint32_t[]> &bits;
+        uint64_t *bits;
         size_t block_index;
-        size_t mask;
+        uint64_t bit_mask;
 
-        inline explicit operator bool() const { return !!(bits[block_index] & mask); }
+        inline explicit operator bool() const { return (bits[block_index] & bit_mask) != 0; }
 
         inline reference &operator=(bool value)
         {
             if (value)
-                bits[block_index] |= mask;
+                bits[block_index] |= bit_mask;
             else
-                bits[block_index] &= ~mask;
+                bits[block_index] &= ~bit_mask;
 
             return *this;
         }
     };
 
-    inline reference operator[](size_t index) { return {bits, index >> shift, nth_bit(index & mask)}; }
+    inline reference operator[](size_t index) { return {bits, index >> shift, uint64_t(1) << (index & mask)}; }
 };

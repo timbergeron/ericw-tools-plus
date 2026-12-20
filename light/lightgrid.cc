@@ -30,6 +30,7 @@
 #include <light/light.hh>
 #include <light/entities.hh>
 #include <light/ltface.hh>
+#include <light/trace_metal.hh>
 
 #include <common/lightgrid.hh>
 #include <common/prtfile.hh>
@@ -397,21 +398,61 @@ void LightGrid(bspdata_t *bspdata)
     data.grid_size = {ceil(world_size[0] / data.grid_dist[0]), ceil(world_size[1] / data.grid_dist[1]),
         ceil(world_size[2] / data.grid_dist[2])};
 
-    data.grid_result.resize(data.grid_size[0] * data.grid_size[1] * data.grid_size[2]);
+    const int total_cells = data.grid_size[0] * data.grid_size[1] * data.grid_size[2];
+    data.grid_result.resize(total_cells);
 
-    logging::parallel_for(0, data.grid_size[0] * data.grid_size[1] * data.grid_size[2], [&](int sample_index) {
-        const int z = (sample_index / (data.grid_size[0] * data.grid_size[1]));
-        const int y = (sample_index / data.grid_size[0]) % data.grid_size[1];
-        const int x = sample_index % data.grid_size[0];
+    if (light_options.gpu.value() && Metal_IsAvailable()) {
+        std::vector<qvec3f> fixed_pts(total_cells);
+        std::vector<uint8_t> is_active(total_cells, 0);
 
-        qvec3f world_point = data.grid_mins + (qvec3f{x, y, z} * data.grid_dist);
+        logging::parallel_for(0, total_cells, [&](int sample_index) {
+            const int z = (sample_index / (data.grid_size[0] * data.grid_size[1]));
+            const int y = (sample_index / data.grid_size[0]) % data.grid_size[1];
+            const int x = sample_index % data.grid_size[0];
+            qvec3f world_point = data.grid_mins + (qvec3f{x, y, z} * data.grid_dist);
 
-        lightgrid_samples_t samples;
+            bool occluded = Light_PointInWorld(&bsp, extended_content_flags, world_point);
+            if (occluded) {
+                auto [fixed_pos, success] = FixLightOnFace(&bsp, world_point, false, 2.0f);
+                if (success) {
+                    occluded = false;
+                    world_point = fixed_pos;
+                }
+            }
+            if (occluded) {
+                data.grid_result[sample_index].occluded = true;
+            } else {
+                fixed_pts[sample_index] = world_point;
+                is_active[sample_index] = 1;
+            }
+        });
 
-        samples = FixPointAndCalcLightgrid(&bsp, world_point);
+        std::vector<qvec3f> active_pts;
+        std::vector<uint32_t> active_indices;
+        active_pts.reserve(total_cells / 2);
+        active_indices.reserve(total_cells / 2);
+        for (int i = 0; i < total_cells; ++i) {
+            if (is_active[i]) {
+                active_pts.push_back(fixed_pts[i]);
+                active_indices.push_back(static_cast<uint32_t>(i));
+            }
+        }
+        CalcLightgrid_GPU(&bsp, active_pts, active_indices, data.grid_result);
+    } else {
+        logging::parallel_for(0, total_cells, [&](int sample_index) {
+            const int z = (sample_index / (data.grid_size[0] * data.grid_size[1]));
+            const int y = (sample_index / data.grid_size[0]) % data.grid_size[1];
+            const int x = sample_index % data.grid_size[0];
 
-        data.grid_result[sample_index] = samples;
-    });
+            qvec3f world_point = data.grid_mins + (qvec3f{x, y, z} * data.grid_dist);
+
+            lightgrid_samples_t samples;
+
+            samples = FixPointAndCalcLightgrid(&bsp, world_point);
+
+            data.grid_result[sample_index] = samples;
+        });
+    }
 
     // the maximum used styles across the map.
     data.num_styles = [&]() {

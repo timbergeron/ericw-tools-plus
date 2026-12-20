@@ -1,6 +1,7 @@
 set(VIS_INCLUDES
 	../include/vis/leafbits.hh
-	../include/vis/vis.hh)
+	../include/vis/vis.hh
+	../include/vis/vis_metal.hh)
 
 set(VIS_SOURCES
 	flow.cc
@@ -9,8 +10,22 @@ set(VIS_SOURCES
 	state.cc
 	${VIS_INCLUDES})
 
+if (APPLE AND ENABLE_METAL)
+	set(VIS_SOURCES
+		vis_metal.mm
+		${VIS_SOURCES})
+	set_source_files_properties(vis_metal.mm PROPERTIES
+		SKIP_PRECOMPILE_HEADERS ON
+		COMPILE_FLAGS "-fobjc-arc -Wno-unguarded-availability-new")
+endif()
+
 add_library(libvis STATIC ${VIS_SOURCES})
 target_link_libraries(libvis PRIVATE common ${CMAKE_THREAD_LIBS_INIT} fmt::fmt)
+
+if (APPLE AND ENABLE_METAL)
+	target_link_libraries(libvis PRIVATE "-framework Metal" "-framework Foundation")
+	target_compile_definitions(libvis PUBLIC HAVE_METAL)
+endif()
 
 # FIXME: still needed?
 find_library(M_LIB m)

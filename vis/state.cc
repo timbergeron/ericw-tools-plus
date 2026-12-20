@@ -103,7 +103,7 @@ static void DecompressBits(leafbits_t &dst, const uint8_t *src)
     for (size_t i = 0; i < numbytes; i++) {
         uint8_t val = *src++;
         uint32_t shift = (i << 3) & leafbits_t::mask;
-        dst.data()[i >> (leafbits_t::shift - 3)] |= (uint32_t)val << shift;
+        dst.data()[i >> (leafbits_t::shift - 3)] |= static_cast<uint64_t>(val) << shift;
         if (val != 0 && val != 0xff)
             continue;
 
@@ -115,7 +115,7 @@ static void DecompressBits(leafbits_t &dst, const uint8_t *src)
         while (--rep) {
             i++;
             shift = (i << 3) & leafbits_t::mask;
-            dst.data()[i >> (leafbits_t::shift - 3)] |= (uint32_t)val << shift;
+            dst.data()[i >> (leafbits_t::shift - 3)] |= static_cast<uint64_t>(val) << shift;
         }
     }
 }
@@ -127,7 +127,7 @@ static void CopyLeafBits(leafbits_t &dst, const uint8_t *src, size_t numleafs)
 
     for (size_t i = 0; i < numbytes; i++) {
         const uint32_t shift = (i << 3) & leafbits_t::mask;
-        dst.data()[i >> (leafbits_t::shift - 3)] |= (uint32_t)(*src++) << shift;
+        dst.data()[i >> (leafbits_t::shift - 3)] |= static_cast<uint64_t>(*src++) << shift;
     }
 }
 
