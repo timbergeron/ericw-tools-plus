@@ -4686,6 +4686,198 @@ static void HarvestDirectSlot(const mbsp_t *bsp, std::span<lightsurf_t> light_su
     slot.active = false;
 }
 
+static inline float AabbPointMinDistSq(const aabb3f &b, const qvec3f &p)
+{
+    float d2 = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        if (p[i] < b.mins()[i]) {
+            const float d = b.mins()[i] - p[i];
+            d2 += d * d;
+        } else if (p[i] > b.maxs()[i]) {
+            const float d = p[i] - b.maxs()[i];
+            d2 += d * d;
+        }
+    }
+    return d2;
+}
+
+static inline bool CullEntityByAabb(const settings::worldspawn_keys &cfg, const light_t *entity, const aabb3f &sb,
+    float gate)
+{
+    const qvec3f orig = entity->origin.value();
+    const float min_d2 = AabbPointMinDistSq(sb, orig);
+    if (min_d2 > 0.0f) {
+        const float min_dist = std::sqrt(min_d2);
+        // Tight AABB distance attenuation cull (exact conservative vs bounding sphere)
+        if (fabsf(GetLightValue(cfg, entity, min_dist)) <= gate) {
+            return true;
+        }
+        // Tight conservative spotlight cone cull for cones < 180 deg (spotfalloff < 0)
+        if (entity->spotlight && entity->spotfalloff < 0.0f) {
+            const float min_dot = qv::dot(entity->spotvec, orig) - AabbSupportMax(sb, entity->spotvec);
+            if (min_dot > 0.0f || min_dot > entity->spotfalloff * min_dist) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct sky_pvs_mask_t
+{
+    struct word_entry_t
+    {
+        size_t byte_offset;
+        uint64_t mask;
+    };
+    std::vector<word_entry_t> words;
+    std::vector<std::pair<size_t, uint8_t>> tail_bytes;
+    bool valid = false;
+};
+
+static sky_pvs_mask_t BuildSkyPvsMask(const mbsp_t *bsp)
+{
+    sky_pvs_mask_t res;
+    if (std::getenv("LIGHT_GPU_NO_SKY_PVS") != nullptr) {
+        return res;
+    }
+    if (light_options.visapprox.value() != visapprox_t::VIS || bsp->dvis.bits.empty()) {
+        return res;
+    }
+    const size_t pvssize = DecompressedVisSize(bsp);
+    if (pvssize == 0) {
+        return res;
+    }
+
+    std::vector<uint8_t> bits(pvssize, 0);
+    const auto *game = bsp->loadversion->game;
+    const bool is_q2 = (game->id == GAME_QUAKE_II);
+    const bool has_clusters = game->has_cluster_support;
+    bool any_sky = false;
+
+    auto add_leaf_bit = [&](const mleaf_t *leaf) -> bool {
+        if (!leaf) {
+            return false;
+        }
+        const auto contents = game->create_contents_from_native(leaf->contents);
+        if (contents.is_solid()) {
+            return true; // Solid leaf cannot be seen from open space
+        }
+        if (contents.is_liquid()) {
+            return false; // Conservative bailout when sky borders liquid (watervis may be off)
+        }
+        int32_t vb = VIS_BIT_ALWAYS_CULL;
+        if (has_clusters) {
+            if (leaf->cluster >= 0 && leaf->cluster < static_cast<int>(bsp->dvis.bit_offsets.size()) &&
+                bsp->dvis.get_bit_offset(VIS_PVS, leaf->cluster) < bsp->dvis.bits.size()) {
+                vb = leaf->cluster;
+            }
+        } else {
+            const size_t leafnum = static_cast<size_t>(leaf - bsp->dleafs.data());
+            const int visleaf = LeafnumToVisleaf(static_cast<int>(leafnum));
+            if (leafnum > 0 && visleaf >= 0 && visleaf < bsp->dmodels[0].visleafs) {
+                vb = visleaf;
+            }
+        }
+        if (vb >= 0) {
+            const size_t byte_idx = static_cast<size_t>(vb) >> 3;
+            if (byte_idx < pvssize) {
+                bits[byte_idx] |= static_cast<uint8_t>(1u << (vb & 7));
+            }
+        }
+        return true;
+    };
+
+    for (size_t fi = 0; fi < bsp->dfaces.size(); ++fi) {
+        const mface_t *face = &bsp->dfaces[fi];
+        bool is_sky = false;
+        if (is_q2) {
+            const int flags = Face_ContentsOrSurfaceFlags(bsp, face);
+            is_sky = (flags & Q2_SURF_SKY) != 0;
+        } else {
+            const char *texname = Face_TextureName(bsp, face);
+            is_sky = (texname && !Q_strncasecmp("sky", texname, 3));
+        }
+        if (!is_sky) {
+            continue;
+        }
+        any_sky = true;
+        const modelinfo_t *mi = ModelInfoForFace(bsp, static_cast<int>(fi));
+        if (!mi || !mi->isWorld()) {
+            return res; // Non-world sky face: stay conservative and disable PVS sky cull
+        }
+        const auto leaves = FaceToLeaves(fi);
+        bool saw_non_sky_leaf = false;
+        for (const mleaf_t *leaf : leaves) {
+            if (!add_leaf_bit(leaf)) {
+                return res;
+            }
+            if (!game->create_contents_from_native(leaf->contents).is_sky()) {
+                saw_non_sky_leaf = true;
+            }
+        }
+        if (!saw_non_sky_leaf) {
+            // Sky face was only listed in CONTENTS_SKY (or unmapped): probe both sides of centroid
+            // and slightly-inset vertices so any bordering empty leaf is included.
+            const qvec3f c = Face_Centroid(bsp, face);
+            const qvec3f n = qvec3f(Face_Normal(bsp, face));
+            auto probe_point = [&](const qvec3f &pt) -> bool {
+                const mleaf_t *lf = Light_PointInLeaf(bsp, pt);
+                return !lf || add_leaf_bit(lf);
+            };
+            if (!probe_point(c + n) || !probe_point(c - n)) {
+                return res;
+            }
+            for (int v = 0; v < face->numedges; ++v) {
+                const qvec3f vp = Face_PointAtIndex(bsp, face, v) * 0.95f + c * 0.05f;
+                if (!probe_point(vp + n) || !probe_point(vp - n)) {
+                    return res;
+                }
+            }
+        }
+    }
+
+    if (!any_sky) {
+        return res;
+    }
+
+    size_t j = 0;
+    for (; j + 8 <= pvssize; j += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, bits.data() + j, 8);
+        if (w != 0) {
+            res.words.push_back({j, w});
+        }
+    }
+    for (; j < pvssize; ++j) {
+        if (bits[j] != 0) {
+            res.tail_bytes.push_back({j, bits[j]});
+        }
+    }
+    res.valid = true;
+    return res;
+}
+
+static inline bool CanPvsSeeSky(const sky_pvs_mask_t &mask, const uint8_t *pvs_ptr, bool pvs_all_visible)
+{
+    if (!mask.valid || pvs_all_visible || pvs_ptr == nullptr) {
+        return true;
+    }
+    for (const auto &e : mask.words) {
+        uint64_t w = 0;
+        std::memcpy(&w, pvs_ptr + e.byte_offset, 8);
+        if (w & e.mask) {
+            return true;
+        }
+    }
+    for (const auto &tb : mask.tail_bytes) {
+        if (pvs_ptr[tb.first] & tb.second) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void RunGpuEntityPass(const mbsp_t *bsp, std::span<lightsurf_t> light_surfaces,
     const std::vector<uint32_t> &active_faces, const entity_light_accel_t &accel,
     const std::vector<const light_t *> &fallback_lights, const settings::worldspawn_keys &cfg)
@@ -4784,7 +4976,7 @@ static void RunGpuEntityPass(const mbsp_t *bsp, std::span<lightsurf_t> light_sur
                             return;
                         }
                     }
-                    if (CullLight(entity, &ls)) {
+                    if (CullLight(entity, &ls) || CullEntityByAabb(cfg, entity, ls.sample_bounds, gate)) {
                         return;
                     }
 
@@ -4994,6 +5186,7 @@ static void RunGpuSkyPass(const mbsp_t *bsp, std::span<lightsurf_t> light_surfac
     const bool has_filter = Metal_HasFilterGeom();
     const aabb3f &sky_bounds = Embree_SkyBounds();
     const float gate = light_options.gate.value();
+    const sky_pvs_mask_t sky_pvs = BuildSkyPvsMask(bsp);
 
     std::vector<metal_sun_t> gpu_suns;
     gpu_suns.reserve(suns.size());
@@ -5058,6 +5251,9 @@ static void RunGpuSkyPass(const mbsp_t *bsp, std::span<lightsurf_t> light_surfac
                 const uint32_t fi = active_faces[idx];
                 lightsurf_t &ls = light_surfaces[fi];
                 if (!(ls.object_channel_mask & CHANNEL_MASK_DEFAULT)) {
+                    continue;
+                }
+                if (!CanPvsSeeSky(sky_pvs, ls.pvs_ptr, ls.pvs_all_visible)) {
                     continue;
                 }
 
@@ -5271,6 +5467,7 @@ struct gpu_vpl_shard_t
 {
     std::vector<metal_vpl_sample_t> samples;
     std::vector<uint32_t> orig_sample_indices;
+    std::vector<uint32_t> orig_face_indices;
     std::vector<uint32_t> vpl_refs;
     std::vector<metal_vpl_warp_task_t> tasks;
     std::vector<gpu_vpl_task_meta_t> task_metas;
@@ -5282,6 +5479,79 @@ struct gpu_vpl_shard_t
     size_t gpu_task_base = 0;
     size_t gpu_out_base = 0;
 };
+
+static inline uint64_t PackSpatialCellKey(const qvec3f &c, float inv_cell, uint32_t extra_bits)
+{
+    const uint64_t cx = static_cast<uint64_t>(static_cast<int64_t>(std::floor(c[0] * inv_cell)) + 524288ll) & 0xFFFFFull;
+    const uint64_t cy = static_cast<uint64_t>(static_cast<int64_t>(std::floor(c[1] * inv_cell)) + 524288ll) & 0xFFFFFull;
+    const uint64_t cz = static_cast<uint64_t>(static_cast<int64_t>(std::floor(c[2] * inv_cell)) + 524288ll) & 0xFFFFFull;
+    return (cx << 44) | (cy << 24) | (cz << 4) | (extra_bits & 0xFu);
+}
+
+static inline uint32_t DominantNormalBucket6(const qvec3f &n)
+{
+    const float ax = fabsf(n[0]);
+    const float ay = fabsf(n[1]);
+    const float az = fabsf(n[2]);
+    if (ax >= ay && ax >= az) {
+        return n[0] >= 0.0f ? 0u : 1u;
+    }
+    if (ay >= az) {
+        return n[1] >= 0.0f ? 2u : 3u;
+    }
+    return n[2] >= 0.0f ? 4u : 5u;
+}
+
+static inline const uint8_t *ResolveClusterPvs(
+    const uint8_t *const *ptrs, uint32_t count, size_t pvssize, std::vector<uint8_t> &scratch)
+{
+    if (count == 0) {
+        return nullptr;
+    }
+    if (count == 1) {
+        return ptrs[0];
+    }
+    scratch.resize(pvssize);
+    std::memcpy(scratch.data(), ptrs[0], pvssize);
+    const size_t n64 = pvssize >> 3;
+    for (uint32_t p = 1; p < count; ++p) {
+        const uint8_t *src = ptrs[p];
+        uint64_t *dst64 = reinterpret_cast<uint64_t *>(scratch.data());
+        const uint64_t *src64 = reinterpret_cast<const uint64_t *>(src);
+        for (size_t i = 0; i < n64; ++i) {
+            dst64[i] |= src64[i];
+        }
+        for (size_t i = n64 << 3; i < pvssize; ++i) {
+            scratch[i] |= src[i];
+        }
+    }
+    return scratch.data();
+}
+
+static inline bool SurfaceLight_VisCullPtr(
+    const uint8_t *pvs_ptr, bool pvs_all_visible, const lightsurf_t *lightsurf_b)
+{
+    if (light_options.visapprox.value() == visapprox_t::VIS) {
+        if (pvs_ptr == nullptr && !pvs_all_visible) {
+            return false;
+        }
+        for (int32_t vb : lightsurf_b->leaf_vis_bits) {
+            if (vb == VIS_BIT_NEVER_CULL) {
+                continue;
+            }
+            if (pvs_all_visible) {
+                if (vb == VIS_BIT_ALWAYS_CULL) {
+                    return true;
+                }
+                continue;
+            }
+            if (vb == VIS_BIT_ALWAYS_CULL || !(pvs_ptr[vb >> 3] & (1 << (vb & 7)))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 struct gpu_vpl_slot_state_t
 {
@@ -5299,6 +5569,12 @@ static float GpuLightcutErrThreshold()
         }
         return 0.5f; // RGB units out of 255 (~0.002 in HDR)
     }();
+    return val;
+}
+
+static bool GpuBounceFullSupersample()
+{
+    static bool val = (std::getenv("LIGHT_GPU_BOUNCE_FULL") != nullptr);
     return val;
 }
 
@@ -5885,8 +6161,8 @@ static void QueryGpuVplLightTree(const gpu_vpl_light_tree_t &tree, const aabb3f 
                         continue;
                     }
                     if (has_pvs) {
-                        if (ls != nullptr) {
-                            if (SurfaceLight_VisCull(ls, lf.surf)) {
+                        if (lf.surf != nullptr) {
+                            if (SurfaceLight_VisCullPtr(pvs_ptr, pvs_all_visible, lf.surf)) {
                                 continue;
                             }
                         } else if (vis_cull_bit(lf.vis_bit)) {
@@ -6019,14 +6295,189 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
     Metal_UploadVpls(vpl_tree.gpu_vpls.data(), vpl_tree.gpu_vpls.size(), vpl_tree.gpu_points.data(),
         vpl_tree.gpu_points.size());
 
-    // 2) Double-buffered SIMD-coherent GPU-native VPL shading loop
+    // 2) Build spatial + normal-bucket face clusters for Lightcuts to keep 32-lane warps full
+    //    and amortize CPU Lightcuts tree traversal across nearby co-oriented small faces.
     constexpr size_t MAX_SLICE_POINTS = 96;
     constexpr size_t TARGET_BATCH_CANDIDATES = 64ull * 1024ull * 1024ull;
+    const int extra = light_options.extra.value();
+    const bool decimate_bounce = bounce_depth.has_value() && (extra > 1) && !GpuBounceFullSupersample();
+    const size_t pvssize = DecompressedVisSize(bsp);
+
+    struct vpl_face_cluster_t
+    {
+        uint32_t face_start;
+        uint32_t face_count;
+        uint32_t pvs_start;
+        uint8_t pvs_count;
+        bool pvs_all_visible;
+        bool check_surf_plane;
+        aabb3f bounds;
+        qvec3f normal;
+    };
+
+    std::vector<uint32_t> cluster_faces;
+    cluster_faces.reserve(active_faces.size());
+    std::vector<const uint8_t *> cluster_pvs_ptrs;
+    cluster_pvs_ptrs.reserve(active_faces.size());
+    std::vector<vpl_face_cluster_t> clusters;
+    clusters.reserve(active_faces.size());
+
+    auto push_single_face_cluster = [&](uint32_t fi) {
+        const lightsurf_t &ls = light_surfaces[fi];
+        const uint32_t fstart = static_cast<uint32_t>(cluster_faces.size());
+        cluster_faces.push_back(fi);
+        uint32_t pstart = static_cast<uint32_t>(cluster_pvs_ptrs.size());
+        uint8_t pcnt = 0;
+        if (!ls.pvs_all_visible && ls.pvs_ptr != nullptr) {
+            cluster_pvs_ptrs.push_back(ls.pvs_ptr);
+            pcnt = 1;
+        }
+        clusters.push_back(vpl_face_cluster_t{
+            fstart, 1u, pstart, pcnt, ls.pvs_all_visible, (ls.uniform_normal && !ls.twosided),
+            ls.sample_bounds, ls.first_unoccluded_normal});
+    };
+
+    if (use_lightcuts) {
+        struct small_face_entry_t
+        {
+            uint64_t cell_key;
+            uint32_t norm_key;
+            uintptr_t pvs_addr;
+            uint32_t fi;
+            uint32_t est_n;
+        };
+        std::vector<small_face_entry_t> small_entries;
+        small_entries.reserve(active_faces.size());
+        constexpr float CELL_INV = 1.0f / 96.0f;
+        constexpr uint32_t MERGE_THRESHOLD = 48u;
+        constexpr uint32_t MAX_CLUSTER_EST = 128u;
+        constexpr uint32_t MAX_CLUSTER_PVS = 4u;
+        constexpr float MAX_CLUSTER_DIAG_SQ = 192.0f * 192.0f;
+
+        auto quant_norm_key = [](const qvec3f &n) -> uint32_t {
+            const uint32_t qx = static_cast<uint32_t>(static_cast<int>(std::lround(n[0] * 64.0f)) + 128) & 0xFFu;
+            const uint32_t qy = static_cast<uint32_t>(static_cast<int>(std::lround(n[1] * 64.0f)) + 128) & 0xFFu;
+            const uint32_t qz = static_cast<uint32_t>(static_cast<int>(std::lround(n[2] * 64.0f)) + 128) & 0xFFu;
+            return (qx << 16) | (qy << 8) | qz;
+        };
+
+        for (uint32_t fi : active_faces) {
+            const lightsurf_t &ls = light_surfaces[fi];
+            if (!(ls.object_channel_mask & CHANNEL_MASK_DEFAULT)) {
+                continue;
+            }
+            const uint32_t est_n = decimate_bounce
+                ? static_cast<uint32_t>((ls.width / extra) * (ls.height / extra))
+                : static_cast<uint32_t>(ls.unoccluded_count);
+            if (est_n == 0) {
+                continue;
+            }
+            if (est_n >= MERGE_THRESHOLD || ls.pvs_all_visible || ls.pvs_ptr == nullptr || pvssize == 0) {
+                push_single_face_cluster(fi);
+            } else {
+                const qvec3f center = (ls.sample_bounds.mins() + ls.sample_bounds.maxs()) * 0.5f;
+                const bool planar = (ls.uniform_normal && !ls.twosided);
+                const uint32_t nb = planar ? DominantNormalBucket6(ls.first_unoccluded_normal) : 6u;
+                const uint32_t nk = planar ? quant_norm_key(ls.first_unoccluded_normal) : 0xFFFFFFFFu;
+                small_entries.push_back(small_face_entry_t{
+                    PackSpatialCellKey(center, CELL_INV, nb), nk,
+                    reinterpret_cast<uintptr_t>(ls.pvs_ptr), fi, est_n});
+            }
+        }
+
+        std::sort(small_entries.begin(), small_entries.end(),
+            [](const small_face_entry_t &a, const small_face_entry_t &b) {
+                if (a.cell_key != b.cell_key)
+                    return a.cell_key < b.cell_key;
+                if (a.norm_key != b.norm_key)
+                    return a.norm_key < b.norm_key;
+                return a.pvs_addr < b.pvs_addr;
+            });
+
+        const uint8_t *uniq_pvs[MAX_CLUSTER_PVS];
+        size_t i = 0;
+        while (i < small_entries.size()) {
+            const uint64_t ck = small_entries[i].cell_key;
+            const uint32_t nk = small_entries[i].norm_key;
+            size_t run_end = i + 1;
+            while (run_end < small_entries.size() && small_entries[run_end].cell_key == ck &&
+                   small_entries[run_end].norm_key == nk) {
+                ++run_end;
+            }
+
+            size_t k = i;
+            while (k < run_end) {
+                const uint32_t fstart = static_cast<uint32_t>(cluster_faces.size());
+                const lightsurf_t &ls0 = light_surfaces[small_entries[k].fi];
+                aabb3f cb = ls0.sample_bounds;
+                qvec3f ref_n = ls0.first_unoccluded_normal;
+                const bool same_plane_norm = (ls0.uniform_normal && !ls0.twosided);
+                uint32_t est_sum = small_entries[k].est_n;
+                uint32_t n_pvs = 1;
+                uniq_pvs[0] = ls0.pvs_ptr;
+                cluster_faces.push_back(small_entries[k].fi);
+                ++k;
+
+                while (k < run_end) {
+                    const auto &e = small_entries[k];
+                    if (est_sum + e.est_n > MAX_CLUSTER_EST) {
+                        break;
+                    }
+                    const lightsurf_t &ls = light_surfaces[e.fi];
+                    if (same_plane_norm && qv::dot(ls.first_unoccluded_normal, ref_n) < 0.9999f) {
+                        break;
+                    }
+                    const aabb3f next_b = cb + ls.sample_bounds;
+                    if (qv::length2(next_b.maxs() - next_b.mins()) > MAX_CLUSTER_DIAG_SQ) {
+                        break;
+                    }
+                    bool found_pvs = false;
+                    for (uint32_t p = 0; p < n_pvs; ++p) {
+                        if (uniq_pvs[p] == ls.pvs_ptr) {
+                            found_pvs = true;
+                            break;
+                        }
+                    }
+                    if (!found_pvs) {
+                        if (n_pvs >= MAX_CLUSTER_PVS) {
+                            break;
+                        }
+                        uniq_pvs[n_pvs++] = ls.pvs_ptr;
+                    }
+                    cb = next_b;
+                    est_sum += e.est_n;
+                    cluster_faces.push_back(e.fi);
+                    ++k;
+                }
+
+                const uint32_t pstart = static_cast<uint32_t>(cluster_pvs_ptrs.size());
+                for (uint32_t p = 0; p < n_pvs; ++p) {
+                    cluster_pvs_ptrs.push_back(uniq_pvs[p]);
+                }
+                clusters.push_back(vpl_face_cluster_t{
+                    fstart, static_cast<uint32_t>(cluster_faces.size()) - fstart,
+                    pstart, static_cast<uint8_t>(n_pvs), false, same_plane_norm, cb, ref_n});
+            }
+            i = run_end;
+        }
+    } else {
+        for (uint32_t fi : active_faces) {
+            const lightsurf_t &ls = light_surfaces[fi];
+            if (!(ls.object_channel_mask & CHANNEL_MASK_DEFAULT)) {
+                continue;
+            }
+            push_single_face_cluster(fi);
+        }
+    }
+
+    if (clusters.empty()) {
+        return;
+    }
 
     gpu_vpl_slot_state_t slots[2];
     int cur_idx = 0;
-    size_t chunk_faces = std::clamp<size_t>(512, 32, active_faces.size());
-    double smoothed_cand_per_face = 0.0;
+    size_t chunk_clusters = std::clamp<size_t>(512, 32, clusters.size());
+    double smoothed_cand_per_cluster = 0.0;
 
     double t_cull = 0.0, t_copy = 0.0, t_wait = 0.0, t_scatter = 0.0;
     size_t prof_candidates = 0, prof_tasks = 0, prof_batches = 0;
@@ -6050,6 +6501,25 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
             uint32_t cached_face = UINT32_MAX;
             int32_t cached_style = INVALID_LIGHTSTYLE;
             lightmap_t *cached_lm = nullptr;
+            bool cached_dirty = false;
+
+            auto flush_cached = [&]() {
+                if (cached_dirty && cached_lm != nullptr) {
+                    lightsurf_t &cls = light_surfaces[cached_face];
+                    Lightmap_Save(bsp, &cls.lightmapsByStyle, &cls, cached_lm, cached_style);
+                    cached_dirty = false;
+                }
+            };
+
+            auto switch_face_style = [&](uint32_t fi, int32_t style) {
+                if (fi != cached_face || style != cached_style) {
+                    flush_cached();
+                    cached_face = fi;
+                    cached_style = style;
+                    lightsurf_t &nls = light_surfaces[fi];
+                    cached_lm = Lightmap_ForStyle(&nls.lightmapsByStyle, cached_style, &nls);
+                }
+            };
 
             for (const auto &tm : sh.task_metas) {
                 const metal_vpl_out_t *res = sh_out + tm.out_offset;
@@ -6063,24 +6533,87 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
                 if (!any_hit) {
                     continue;
                 }
-                lightsurf_t &ls = light_surfaces[tm.face_idx];
-                if (tm.face_idx != cached_face || tm.style != cached_style) {
-                    cached_face = tm.face_idx;
-                    cached_style = tm.style;
-                    cached_lm = Lightmap_ForStyle(&ls.lightmapsByStyle, cached_style, &ls);
-                }
                 const uint32_t *orig_ids = sh.orig_sample_indices.data() + tm.orig_idx_offset;
-                for (uint32_t j = 0; j < tm.sample_count; ++j) {
-                    if (res[j].hit_flag <= 0.0f) {
-                        continue;
+                if (tm.face_idx != UINT32_MAX) {
+                    switch_face_style(tm.face_idx, tm.style);
+                    lightsurf_t &ls = light_surfaces[tm.face_idx];
+                    if (decimate_bounce) {
+                        const int lw = ls.width / extra;
+                        for (uint32_t j = 0; j < tm.sample_count; ++j) {
+                            if (res[j].hit_flag <= 0.0f) {
+                                continue;
+                            }
+                            const uint32_t lux = orig_ids[j];
+                            const int lu = static_cast<int>(lux % static_cast<uint32_t>(lw));
+                            const int lv = static_cast<int>(lux / static_cast<uint32_t>(lw));
+                            const qvec3f raw_col{res[j].r, res[j].g, res[j].b};
+                            const int t0 = lv * extra;
+                            const int s0 = lu * extra;
+                            for (int dt = 0; dt < extra; ++dt) {
+                                const int row = (t0 + dt) * ls.width + s0;
+                                for (int ds = 0; ds < extra; ++ds) {
+                                    const int si = row + ds;
+                                    if (!ls.samples[si].occluded) {
+                                        const qvec3f indirect = raw_col * ls.samples[si].dirtscale_default;
+                                        cached_lm->samples[si].color += indirect;
+                                        cached_lm->bounce_color += indirect;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (uint32_t j = 0; j < tm.sample_count; ++j) {
+                            if (res[j].hit_flag <= 0.0f) {
+                                continue;
+                            }
+                            const uint32_t si = orig_ids[j];
+                            const qvec3f indirect =
+                                qvec3f{res[j].r, res[j].g, res[j].b} * ls.samples[si].dirtscale_default;
+                            cached_lm->samples[si].color += indirect;
+                            cached_lm->bounce_color += indirect;
+                        }
                     }
-                    const uint32_t si = orig_ids[j];
-                    const qvec3f indirect = qvec3f{res[j].r, res[j].g, res[j].b} * ls.samples[si].dirtscale_default;
-                    cached_lm->samples[si].color += indirect;
-                    cached_lm->bounce_color += indirect;
+                    cached_dirty = true;
+                } else {
+                    const uint32_t *orig_faces = sh.orig_face_indices.data() + tm.orig_idx_offset;
+                    for (uint32_t j = 0; j < tm.sample_count; ++j) {
+                        if (res[j].hit_flag <= 0.0f) {
+                            continue;
+                        }
+                        const uint32_t fi = orig_faces[j];
+                        switch_face_style(fi, tm.style);
+                        lightsurf_t &ls = light_surfaces[fi];
+                        if (decimate_bounce) {
+                            const int lw = ls.width / extra;
+                            const uint32_t lux = orig_ids[j];
+                            const int lu = static_cast<int>(lux % static_cast<uint32_t>(lw));
+                            const int lv = static_cast<int>(lux / static_cast<uint32_t>(lw));
+                            const qvec3f raw_col{res[j].r, res[j].g, res[j].b};
+                            const int t0 = lv * extra;
+                            const int s0 = lu * extra;
+                            for (int dt = 0; dt < extra; ++dt) {
+                                const int row = (t0 + dt) * ls.width + s0;
+                                for (int ds = 0; ds < extra; ++ds) {
+                                    const int si = row + ds;
+                                    if (!ls.samples[si].occluded) {
+                                        const qvec3f indirect = raw_col * ls.samples[si].dirtscale_default;
+                                        cached_lm->samples[si].color += indirect;
+                                        cached_lm->bounce_color += indirect;
+                                    }
+                                }
+                            }
+                        } else {
+                            const uint32_t si = orig_ids[j];
+                            const qvec3f indirect =
+                                qvec3f{res[j].r, res[j].g, res[j].b} * ls.samples[si].dirtscale_default;
+                            cached_lm->samples[si].color += indirect;
+                            cached_lm->bounce_color += indirect;
+                        }
+                        cached_dirty = true;
+                    }
                 }
-                Lightmap_Save(bsp, &ls.lightmapsByStyle, &ls, cached_lm, cached_style);
             }
+            flush_cached();
         });
 
         const auto tw2 = clk::now();
@@ -6092,11 +6625,11 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
     };
 
     size_t pos = 0;
-    const size_t total_faces = active_faces.size();
+    const size_t total_clusters = clusters.size();
 
-    while (pos < total_faces) {
-        const size_t end = std::min(total_faces, pos + chunk_faces);
-        const size_t batch_face_count = end - pos;
+    while (pos < total_clusters) {
+        const size_t end = std::min(total_clusters, pos + chunk_clusters);
+        const size_t batch_cluster_count = end - pos;
         auto &cur_slot = slots[cur_idx];
         const int prev_idx = cur_idx ^ 1;
 
@@ -6105,6 +6638,7 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
             auto &sh = cur_slot.shards[s];
             sh.samples.clear();
             sh.orig_sample_indices.clear();
+            sh.orig_face_indices.clear();
             sh.vpl_refs.clear();
             sh.tasks.clear();
             sh.task_metas.clear();
@@ -6112,28 +6646,28 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
             sh.candidate_rays = 0;
 
             thread_local static std::vector<style_chunk_ref_t> surviving;
+            thread_local static std::vector<uint8_t> pvs_scratch;
 
-            const size_t f0 = pos + (batch_face_count * s) / GPU_WAVEFRONT_SHARDS;
-            const size_t f1 = pos + (batch_face_count * (s + 1)) / GPU_WAVEFRONT_SHARDS;
+            const size_t c0 = pos + (batch_cluster_count * s) / GPU_WAVEFRONT_SHARDS;
+            const size_t c1 = pos + (batch_cluster_count * (s + 1)) / GPU_WAVEFRONT_SHARDS;
 
-            for (size_t idx = f0; idx < f1; ++idx) {
-                const uint32_t fi = active_faces[idx];
-                lightsurf_t &ls = light_surfaces[fi];
-                if (!(ls.object_channel_mask & CHANNEL_MASK_DEFAULT)) {
-                    continue;
-                }
-
-                const aabb3f &sb = ls.sample_bounds;
-                const bool check_surf_plane = (ls.uniform_normal && !ls.twosided);
-                const qvec3f &sn = ls.first_unoccluded_normal;
+            for (size_t cidx = c0; cidx < c1; ++cidx) {
+                const vpl_face_cluster_t &cl = clusters[cidx];
+                const aabb3f &sb = cl.bounds;
+                const bool check_surf_plane = cl.check_surf_plane;
+                const qvec3f &sn = cl.normal;
                 const float min_s_along_sn = check_surf_plane ? AabbSupportMin(sb, sn) : 0.0f;
 
                 surviving.clear();
 
                 if (use_lightcuts) {
-                    QueryGpuVplLightTree(vpl_tree, sb, &ls, ls.pvs_ptr, ls.pvs_all_visible, check_surf_plane, sn,
+                    const uint8_t *pvs_ptr = cl.pvs_all_visible
+                        ? nullptr
+                        : ResolveClusterPvs(cluster_pvs_ptrs.data() + cl.pvs_start, cl.pvs_count, pvssize, pvs_scratch);
+                    QueryGpuVplLightTree(vpl_tree, sb, nullptr, pvs_ptr, cl.pvs_all_visible, check_surf_plane, sn,
                         min_s_along_sn, use_vis_cull, hotspot_clamp, skydist, lightcut_err, surviving);
                 } else {
+                    const lightsurf_t &ls = light_surfaces[cluster_faces[cl.face_start]];
                     const qvec3f sb_center = (sb.mins() + sb.maxs()) * 0.5f;
                     const float sb_half_diag = qv::length(sb.maxs() - sb.mins()) * 0.5f;
 
@@ -6223,21 +6757,66 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
                     continue;
                 }
 
-                // Pack face's unoccluded samples once
-                const uint32_t face_sample_base = static_cast<uint32_t>(sh.samples.size());
-                const uint32_t face_orig_base = static_cast<uint32_t>(sh.orig_sample_indices.size());
-                const uint32_t self_mid = FaceModelIdx(bsp, ls) & 0x7FFFFFFFu;
-                const uint32_t meta_bits = self_mid | (!ls.twosided ? 0x80000000u : 0u);
-                for (size_t i = 0; i < ls.samples.size(); ++i) {
-                    const auto &smp = ls.samples[i];
-                    if (!smp.occluded) {
-                        sh.samples.push_back(metal_vpl_sample_t{
-                            smp.point[0], smp.point[1], smp.point[2], meta_bits,
-                            smp.normal[0], smp.normal[1], smp.normal[2], 0.0f});
-                        sh.orig_sample_indices.push_back(static_cast<uint32_t>(i));
+                // Pack all unoccluded samples across every face in this cluster contiguously
+                const uint32_t cl_sample_base = static_cast<uint32_t>(sh.samples.size());
+                const uint32_t cl_orig_base = static_cast<uint32_t>(sh.orig_sample_indices.size());
+                const bool single_face = (cl.face_count == 1u);
+                const uint32_t meta_face_idx = single_face ? cluster_faces[cl.face_start] : UINT32_MAX;
+
+                for (uint32_t fk = 0; fk < cl.face_count; ++fk) {
+                    const uint32_t fi = cluster_faces[cl.face_start + fk];
+                    const lightsurf_t &ls = light_surfaces[fi];
+                    const uint32_t self_mid = FaceModelIdx(bsp, ls) & 0x7FFFFFFFu;
+                    const uint32_t meta_bits = self_mid | (!ls.twosided ? 0x80000000u : 0u);
+                    if (decimate_bounce) {
+                        const int lw = ls.width / extra;
+                        const int lh = ls.height / extra;
+                        const float half_e = (static_cast<float>(extra) - 1.0f) * 0.5f;
+                        for (int lv = 0; lv < lh; ++lv) {
+                            const int t0 = lv * extra;
+                            for (int lu = 0; lu < lw; ++lu) {
+                                const int s0 = lu * extra;
+                                int best_si = -1;
+                                float best_d2 = FLT_MAX;
+                                for (int dt = 0; dt < extra; ++dt) {
+                                    const float dy = static_cast<float>(dt) - half_e;
+                                    const int row = (t0 + dt) * ls.width + s0;
+                                    for (int ds = 0; ds < extra; ++ds) {
+                                        const int si = row + ds;
+                                        if (!ls.samples[si].occluded) {
+                                            const float dx = static_cast<float>(ds) - half_e;
+                                            const float d2 = dx * dx + dy * dy;
+                                            if (d2 < best_d2) {
+                                                best_d2 = d2;
+                                                best_si = si;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (best_si >= 0) {
+                                    const auto &smp = ls.samples[best_si];
+                                    sh.samples.push_back(metal_vpl_sample_t{
+                                        smp.point[0], smp.point[1], smp.point[2], meta_bits,
+                                        smp.normal[0], smp.normal[1], smp.normal[2], 0.0f});
+                                    sh.orig_sample_indices.push_back(static_cast<uint32_t>(lv * lw + lu));
+                                    sh.orig_face_indices.push_back(fi);
+                                }
+                            }
+                        }
+                    } else {
+                        for (size_t i = 0; i < ls.samples.size(); ++i) {
+                            const auto &smp = ls.samples[i];
+                            if (!smp.occluded) {
+                                sh.samples.push_back(metal_vpl_sample_t{
+                                    smp.point[0], smp.point[1], smp.point[2], meta_bits,
+                                    smp.normal[0], smp.normal[1], smp.normal[2], 0.0f});
+                                sh.orig_sample_indices.push_back(static_cast<uint32_t>(i));
+                                sh.orig_face_indices.push_back(fi);
+                            }
+                        }
                     }
                 }
-                const uint32_t cs_count = static_cast<uint32_t>(sh.samples.size()) - face_sample_base;
+                const uint32_t cs_count = static_cast<uint32_t>(sh.samples.size()) - cl_sample_base;
                 if (cs_count == 0) {
                     continue;
                 }
@@ -6286,9 +6865,9 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
                             const uint32_t sc = std::min<uint32_t>(32u, cs_count - s0);
                             const uint32_t out_off = static_cast<uint32_t>(sh.out_count);
                             sh.tasks.push_back(metal_vpl_warp_task_t{
-                                face_sample_base + s0, ref_base, out_off, sc | (ref_cnt << 8)});
+                                cl_sample_base + s0, ref_base, out_off, sc | (ref_cnt << 8)});
                             sh.task_metas.push_back(gpu_vpl_task_meta_t{
-                                fi, face_orig_base + s0, out_off, sc, run_style});
+                                meta_face_idx, cl_orig_base + s0, out_off, sc, run_style});
                             sh.out_count += sc;
                             sh.candidate_rays += static_cast<size_t>(sc) * slice_pts;
                         }
@@ -6361,16 +6940,16 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
         // Harvest previous slot while GPU runs cur_slot
         harvest_slot(prev_idx);
 
-        // Adapt batch face count to keep candidate work per dispatch near TARGET_BATCH_CANDIDATES
-        if (total_cands > 0 && batch_face_count > 0) {
-            const double cpf = static_cast<double>(total_cands) / static_cast<double>(batch_face_count);
-            smoothed_cand_per_face =
-                (smoothed_cand_per_face <= 0.0) ? cpf : (0.5 * smoothed_cand_per_face + 0.5 * cpf);
+        // Adapt batch cluster count to keep candidate work per dispatch near TARGET_BATCH_CANDIDATES
+        if (total_cands > 0 && batch_cluster_count > 0) {
+            const double cpc = static_cast<double>(total_cands) / static_cast<double>(batch_cluster_count);
+            smoothed_cand_per_cluster =
+                (smoothed_cand_per_cluster <= 0.0) ? cpc : (0.5 * smoothed_cand_per_cluster + 0.5 * cpc);
             const size_t desired = static_cast<size_t>(
-                static_cast<double>(TARGET_BATCH_CANDIDATES) / std::max(1.0, smoothed_cand_per_face));
-            chunk_faces = std::clamp<size_t>(desired, 32, 8192);
+                static_cast<double>(TARGET_BATCH_CANDIDATES) / std::max(1.0, smoothed_cand_per_cluster));
+            chunk_clusters = std::clamp<size_t>(desired, 32, 8192);
         } else {
-            chunk_faces = std::min<size_t>(chunk_faces * 2, 8192);
+            chunk_clusters = std::min<size_t>(chunk_clusters * 2, 8192);
         }
 
         pos = end;
@@ -6382,9 +6961,9 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
     if (prof) {
         const double tot = std::chrono::duration<double>(clk::now() - t_pass_start).count();
         logging::print(
-            "  [GPU {} native{}] vpls={} pts={} reps={} tree={:.3f}s cands={:.2f}M warps={} batches={} cull={:.3f}s copy={:.3f}s wait={:.3f}s scatter={:.3f}s total={:.3f}s\n",
+            "  [GPU {} native{}] clusters={} vpls={} pts={} reps={} tree={:.3f}s cands={:.2f}M warps={} batches={} cull={:.3f}s copy={:.3f}s wait={:.3f}s scatter={:.3f}s total={:.3f}s\n",
             bounce_depth.has_value() ? "bounce" : "surflight", use_lightcuts ? " lightcuts" : "",
-            vpl_tree.orig_vpl_chunks, vpl_tree.orig_points, vpl_tree.rep_nodes_created, t_tree,
+            total_clusters, vpl_tree.orig_vpl_chunks, vpl_tree.orig_points, vpl_tree.rep_nodes_created, t_tree,
             prof_candidates * 1e-6, prof_tasks, prof_batches, t_cull, t_copy, t_wait, t_scatter, tot);
     }
 }
@@ -6570,7 +7149,8 @@ static inline void AddLgOutToSamples(lightgrid_samples_t &dst, int style, const 
 struct lg_cluster_t
 {
     aabb3f bounds;
-    const uint8_t *pvs_ptr = nullptr;
+    uint32_t pvs_start = 0;
+    uint8_t pvs_count = 0;
     uint32_t first_pt = 0;
     uint32_t count = 0;
 };
@@ -6850,7 +7430,9 @@ void CalcLightgrid_GPU(const mbsp_t *bsp, const std::vector<qvec3f> &points,
         BuildEntityLightAccel(cfg);
     }
 
-    // 1) Group active grid points by BSP leaf for shared PVS + coherent 32-lane warps
+    // 1) Group active grid points by BSP leaf, then merge tiny leaves (<32 pts) into
+    //    spatial 160-unit clusters (up to 128 pts / 8 distinct leaves) for full 32-lane warps.
+    const size_t pvssize = DecompressedVisSize(bsp);
     struct pt_leaf_t
     {
         int32_t leaf_num;
@@ -6865,12 +7447,31 @@ void CalcLightgrid_GPU(const mbsp_t *bsp, const std::vector<qvec3f> &points,
     std::sort(pt_leaves.begin(), pt_leaves.end(),
         [](const pt_leaf_t &a, const pt_leaf_t &b) { return a.leaf_num < b.leaf_num; });
 
-    std::vector<qvec3f> sorted_pts(points.size());
-    std::vector<uint32_t> sorted_gids(points.size());
+    std::vector<qvec3f> sorted_pts;
+    sorted_pts.reserve(points.size());
+    std::vector<uint32_t> sorted_gids;
+    sorted_gids.reserve(points.size());
+    std::vector<const uint8_t *> lg_pvs_ptrs;
+    lg_pvs_ptrs.reserve(points.size() / 8 + 1);
     std::vector<lg_cluster_t> clusters;
-    clusters.reserve(points.size() / 16 + 1);
+    clusters.reserve(points.size() / 32 + 1);
 
-    constexpr uint32_t MAX_CLUSTER_PTS = 128;
+    struct small_leaf_run_t
+    {
+        uint64_t cell_key;
+        uint32_t run_begin;
+        uint32_t run_end;
+        const uint8_t *pvs_ptr;
+        aabb3f bounds;
+    };
+    std::vector<small_leaf_run_t> small_runs;
+
+    constexpr uint32_t MAX_CLUSTER_PTS = 128u;
+    constexpr uint32_t SMALL_LEAF_THRESH = 32u;
+    constexpr uint32_t MAX_LG_CLUSTER_PVS = 8u;
+    constexpr float LG_CELL_INV = 1.0f / 160.0f;
+    constexpr float MAX_LG_DIAG_SQ = 320.0f * 320.0f;
+
     size_t i = 0;
     while (i < pt_leaves.size()) {
         const int32_t lnum = pt_leaves[i].leaf_num;
@@ -6885,28 +7486,120 @@ void CalcLightgrid_GPU(const mbsp_t *bsp, const std::vector<qvec3f> &points,
                 pvs_ptr = pvs_vec->data();
             }
         }
-        for (size_t p0 = i; p0 < j; p0 += MAX_CLUSTER_PTS) {
-            const size_t p1 = std::min(j, p0 + MAX_CLUSTER_PTS);
-            lg_cluster_t cl;
-            cl.pvs_ptr = pvs_ptr;
-            cl.first_pt = static_cast<uint32_t>(p0);
-            cl.count = static_cast<uint32_t>(p1 - p0);
-            for (size_t k = p0; k < p1; ++k) {
-                const uint32_t orig = pt_leaves[k].idx;
-                sorted_pts[k] = points[orig];
-                sorted_gids[k] = grid_indices[orig];
-                cl.bounds += points[orig];
+        const size_t run_len = j - i;
+        if (run_len >= SMALL_LEAF_THRESH || pvs_ptr == nullptr || pvssize == 0) {
+            for (size_t p0 = i; p0 < j; p0 += MAX_CLUSTER_PTS) {
+                const size_t p1 = std::min(j, p0 + MAX_CLUSTER_PTS);
+                lg_cluster_t cl;
+                cl.first_pt = static_cast<uint32_t>(sorted_pts.size());
+                cl.count = static_cast<uint32_t>(p1 - p0);
+                cl.pvs_start = static_cast<uint32_t>(lg_pvs_ptrs.size());
+                if (pvs_ptr != nullptr) {
+                    lg_pvs_ptrs.push_back(pvs_ptr);
+                    cl.pvs_count = 1;
+                }
+                for (size_t k = p0; k < p1; ++k) {
+                    const uint32_t orig = pt_leaves[k].idx;
+                    sorted_pts.push_back(points[orig]);
+                    sorted_gids.push_back(grid_indices[orig]);
+                    cl.bounds += points[orig];
+                }
+                clusters.push_back(cl);
             }
-            clusters.push_back(cl);
+        } else {
+            aabb3f rb;
+            for (size_t k = i; k < j; ++k) {
+                rb += points[pt_leaves[k].idx];
+            }
+            const qvec3f center = (rb.mins() + rb.maxs()) * 0.5f;
+            small_runs.push_back(small_leaf_run_t{
+                PackSpatialCellKey(center, LG_CELL_INV, 0u),
+                static_cast<uint32_t>(i), static_cast<uint32_t>(j), pvs_ptr, rb});
         }
         i = j;
     }
+
+    if (!small_runs.empty()) {
+        std::sort(small_runs.begin(), small_runs.end(),
+            [](const small_leaf_run_t &a, const small_leaf_run_t &b) { return a.cell_key < b.cell_key; });
+
+        const uint8_t *uniq_pvs[MAX_LG_CLUSTER_PVS];
+        size_t r = 0;
+        while (r < small_runs.size()) {
+            const uint64_t ck = small_runs[r].cell_key;
+            size_t r_end = r + 1;
+            while (r_end < small_runs.size() && small_runs[r_end].cell_key == ck) {
+                ++r_end;
+            }
+            size_t k = r;
+            while (k < r_end) {
+                lg_cluster_t cl;
+                cl.first_pt = static_cast<uint32_t>(sorted_pts.size());
+                cl.bounds = small_runs[k].bounds;
+                uint32_t n_pvs = 1;
+                uniq_pvs[0] = small_runs[k].pvs_ptr;
+                for (uint32_t p = small_runs[k].run_begin; p < small_runs[k].run_end; ++p) {
+                    const uint32_t orig = pt_leaves[p].idx;
+                    sorted_pts.push_back(points[orig]);
+                    sorted_gids.push_back(grid_indices[orig]);
+                }
+                ++k;
+
+                while (k < r_end) {
+                    const auto &sr = small_runs[k];
+                    const uint32_t sr_len = sr.run_end - sr.run_begin;
+                    const uint32_t cur_cnt = static_cast<uint32_t>(sorted_pts.size()) - cl.first_pt;
+                    if (cur_cnt + sr_len > MAX_CLUSTER_PTS) {
+                        break;
+                    }
+                    const aabb3f next_b = cl.bounds + sr.bounds;
+                    if (qv::length2(next_b.maxs() - next_b.mins()) > MAX_LG_DIAG_SQ) {
+                        break;
+                    }
+                    bool found = false;
+                    for (uint32_t u = 0; u < n_pvs; ++u) {
+                        if (uniq_pvs[u] == sr.pvs_ptr) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        if (n_pvs >= MAX_LG_CLUSTER_PVS) {
+                            break;
+                        }
+                        uniq_pvs[n_pvs++] = sr.pvs_ptr;
+                    }
+                    cl.bounds = next_b;
+                    for (uint32_t p = sr.run_begin; p < sr.run_end; ++p) {
+                        const uint32_t orig = pt_leaves[p].idx;
+                        sorted_pts.push_back(points[orig]);
+                        sorted_gids.push_back(grid_indices[orig]);
+                    }
+                    ++k;
+                }
+
+                cl.count = static_cast<uint32_t>(sorted_pts.size()) - cl.first_pt;
+                cl.pvs_start = static_cast<uint32_t>(lg_pvs_ptrs.size());
+                cl.pvs_count = static_cast<uint8_t>(n_pvs);
+                for (uint32_t u = 0; u < n_pvs; ++u) {
+                    lg_pvs_ptrs.push_back(uniq_pvs[u]);
+                }
+                clusters.push_back(cl);
+            }
+            r = r_end;
+        }
+    }
+
+    auto resolve_lg_pvs = [&](const lg_cluster_t &cl, std::vector<uint8_t> &scratch) -> const uint8_t * {
+        return ResolveClusterPvs(lg_pvs_ptrs.data() + cl.pvs_start, cl.pvs_count, pvssize, scratch);
+    };
 
     const float gate = cfg.gate.value();
     const float surflight_gate = cfg.emissivequality.value() == emissivequality_t::HIGH ? 0.0f : 0.01f;
     const bool use_vis_cull = (cfg.visapprox.value() == visapprox_t::VIS);
     const float skydist = cfg.surflightskydist.value();
     const float lightcut_err = GpuLightcutErrThreshold();
+    const sky_pvs_mask_t sky_pvs = BuildSkyPvsMask(bsp);
 
     // Helper: run GPU entity pass (positive or negative)
     auto run_lg_entities = [&](const char *label, const entity_light_accel_t &accel,
@@ -6938,7 +7631,15 @@ void CalcLightgrid_GPU(const mbsp_t *bsp, const std::vector<qvec3f> &points,
             RunGpuLgStage(
                 label, clusters, sorted_pts, sorted_gids, grid_result, 64, nullptr,
                 [&](const lg_cluster_t &cl, std::vector<style_chunk_ref_t> &out) {
+                    thread_local static std::vector<uint8_t> pvs_scratch;
+                    const uint8_t *cl_pvs = resolve_lg_pvs(cl, pvs_scratch);
                     auto add_ent = [&](const light_t *entity) {
+                        if (use_vis_cull && entity->default_channels && VisCullBitPtr(cl_pvs, entity->vis_bit)) {
+                            return;
+                        }
+                        if (CullEntityByAabb(cfg, entity, cl.bounds, gate)) {
+                            return;
+                        }
                         auto it = light_map.find(entity);
                         if (it != light_map.end()) {
                             out.push_back(style_chunk_ref_t{entity->style.value(), it->second});
@@ -6948,6 +7649,9 @@ void CalcLightgrid_GPU(const mbsp_t *bsp, const std::vector<qvec3f> &points,
                         if (!accel.bvh.empty()) {
                             accel.bvh.query_box(cl.bounds, [&](const compact_entity_light_t &cel) {
                                 if (cel.light_channel_mask != CHANNEL_MASK_DEFAULT) {
+                                    return;
+                                }
+                                if (use_vis_cull && cel.default_channels && VisCullBitPtr(cl_pvs, cel.vis_bit)) {
                                     return;
                                 }
                                 if (cel.query_bounds.disjoint(cl.bounds)) {
@@ -6996,6 +7700,11 @@ void CalcLightgrid_GPU(const mbsp_t *bsp, const std::vector<qvec3f> &points,
         RunGpuLgStage(
             label, clusters, sorted_pts, sorted_gids, grid_result, 64, nullptr,
             [&](const lg_cluster_t &cl, std::vector<style_chunk_ref_t> &out) {
+                thread_local static std::vector<uint8_t> pvs_scratch;
+                const uint8_t *cl_pvs = resolve_lg_pvs(cl, pvs_scratch);
+                if (!CanPvsSeeSky(sky_pvs, cl_pvs, false)) {
+                    return;
+                }
                 for (uint32_t si = 0; si < static_cast<uint32_t>(gpu_suns.size()); ++si) {
                     if (!SampleBoundsCanReachSkyBounds(cl.bounds, sky_bounds, suns[si]->sunvec_normalized)) {
                         continue;
@@ -7087,11 +7796,13 @@ void CalcLightgrid_GPU(const mbsp_t *bsp, const std::vector<qvec3f> &points,
         Metal_UploadVpls(
             tree.gpu_vpls.data(), tree.gpu_vpls.size(), tree.gpu_points.data(), tree.gpu_points.size());
 
-        const float eff_err = use_lc ? lightcut_err : 0.0f;
+        const float eff_err = use_lc ? (is_bounce ? std::max(lightcut_err, 1.25f) : lightcut_err) : 0.0f;
         RunGpuLgStage(
             label, clusters, sorted_pts, sorted_gids, grid_result, 96, &tree.chunk_point_counts,
             [&](const lg_cluster_t &cl, std::vector<style_chunk_ref_t> &out) {
-                QueryGpuVplLightTree(tree, cl.bounds, nullptr, cl.pvs_ptr, false, false, qvec3f{0, 0, 0}, 0.0f,
+                thread_local static std::vector<uint8_t> pvs_scratch;
+                const uint8_t *cl_pvs = resolve_lg_pvs(cl, pvs_scratch);
+                QueryGpuVplLightTree(tree, cl.bounds, nullptr, cl_pvs, false, false, qvec3f{0, 0, 0}, 0.0f,
                     use_vis_cull, hotspot_clamp, skydist, eff_err, out);
             },
             [&](int sidx, size_t task_cnt) {

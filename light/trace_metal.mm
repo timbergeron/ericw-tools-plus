@@ -567,7 +567,7 @@ kernel void trace_vpl_opaque(
     it.accept_any_intersection(true);
 
     for (uint vr = 0u; vr < vpl_ref_count; ++vr) {
-        GpuVpl vpl = vpls[vpl_refs[task.vpl_ref_base + vr]];
+        device const GpuVpl &vpl = vpls[vpl_refs[task.vpl_ref_base + vr]];
         float3 vnorm = vpl.norm_atten.xyz;
         float scale_atten = vpl.norm_atten.w;
         float3 col_int = vpl.col_maxdsq.xyz;
@@ -664,7 +664,7 @@ kernel void trace_vpl_filtered(
     it.accept_any_intersection(true);
 
     for (uint vr = 0u; vr < vpl_ref_count; ++vr) {
-        GpuVpl vpl = vpls[vpl_refs[task.vpl_ref_base + vr]];
+        device const GpuVpl &vpl = vpls[vpl_refs[task.vpl_ref_base + vr]];
         float3 vnorm = vpl.norm_atten.xyz;
         float scale_atten = vpl.norm_atten.w;
         float3 col_int = vpl.col_maxdsq.xyz;
@@ -1155,7 +1155,7 @@ kernel void trace_entity_filtered(
                 float3 glasscol = float3(p.glass_rgb_hit.xyz) * (1.0f / 255.0f);
                 col = mix(col, col * glasscol, p.glass_opacity);
             }
-            if (((L.flags & 32u) != 0u) && p.dynamic_style != 0) {
+            if (dp.dyn_capacity != 0u && ((L.flags & 32u) != 0u) && p.dynamic_style != 0) {
                 uint idx = atomic_fetch_add_explicit(dyn_count, 1u, memory_order_relaxed);
                 if (idx < dp.dyn_capacity) {
                     dyn_records[idx].task_idx = warp_id;
@@ -1321,7 +1321,7 @@ kernel void trace_sky_native_filtered(
                     float3 glasscol = float3(p.glass_rgb_hit.xyz) * (1.0f / 255.0f);
                     col = mix(col, col * glasscol, p.glass_opacity);
                 }
-                if (((sun.flags & 2u) != 0u) && p.dynamic_style != 0) {
+                if (dp.dyn_capacity != 0u && ((sun.flags & 2u) != 0u) && p.dynamic_style != 0) {
                     uint idx = atomic_fetch_add_explicit(dyn_count, 1u, memory_order_relaxed);
                     if (idx < dp.dyn_capacity) {
                         dyn_records[idx].task_idx = warp_id;
@@ -1616,7 +1616,7 @@ kernel void trace_lg_vpl_opaque(
     it.accept_any_intersection(true);
 
     for (uint vr = 0u; vr < vpl_ref_count; ++vr) {
-        GpuVpl vpl = vpls[vpl_refs[task.vpl_ref_base + vr]];
+        device const GpuVpl &vpl = vpls[vpl_refs[task.vpl_ref_base + vr]];
         float3 vnorm = vpl.norm_atten.xyz;
         float scale_atten = vpl.norm_atten.w;
         float3 col_int = vpl.col_maxdsq.xyz;
@@ -1696,7 +1696,7 @@ kernel void trace_lg_vpl_filtered(
     it.accept_any_intersection(true);
 
     for (uint vr = 0u; vr < vpl_ref_count; ++vr) {
-        GpuVpl vpl = vpls[vpl_refs[task.vpl_ref_base + vr]];
+        device const GpuVpl &vpl = vpls[vpl_refs[task.vpl_ref_base + vr]];
         float3 vnorm = vpl.norm_atten.xyz;
         float scale_atten = vpl.norm_atten.w;
         float3 col_int = vpl.col_maxdsq.xyz;
@@ -1883,6 +1883,7 @@ struct MetalContext
 
     gpu_scene_params_t sceneParams{};
     bool hasFilterGeom = false;
+    bool hasSwitchableShadows = false;
     bool initialized = false;
 
     std::unordered_map<const img::texture *, uint32_t> skyTexMap;
@@ -2139,6 +2140,7 @@ void ResetMetal()
         g_metal.device = nil;
         g_metal.skyTexMap.clear();
         g_metal.hasFilterGeom = false;
+        g_metal.hasSwitchableShadows = false;
         g_metal.initialized = false;
     }
 }
@@ -2491,6 +2493,13 @@ bool Metal_TraceInit(const mbsp_t *bsp, const std::vector<const mface_t *> &skyf
         g_metal.iftVplFiltered = BuildIFT(g_metal.psoVplFiltered, fnAcceptAll, fnSolidChan, fnFilterTri);
 
         g_metal.hasFilterGeom = !filterTris.empty();
+        g_metal.hasSwitchableShadows = false;
+        for (const auto &ft : filterTris) {
+            if (ft.flags & FLAG_SWITCHABLE_SHADOW) {
+                g_metal.hasSwitchableShadows = true;
+                break;
+            }
+        }
         g_metal.initialized = true;
 
         logging::print("Metal_TraceInit: GPU '{}' ready ({} sky, {} solid, {} filter, {} skip tris; AS {:.2f} MB)\n",
@@ -3015,7 +3024,7 @@ void Metal_SubmitEntitySlot(int slot_idx, size_t task_count, float gate)
 
         gpu_direct_dispatch_params_t dp{};
         dp.task_count = static_cast<uint32_t>(task_count);
-        dp.dyn_capacity = slot.dynCap;
+        dp.dyn_capacity = g_metal.hasSwitchableShadows ? slot.dynCap : 0u;
         dp.gate = gate;
         dp.max_sky_dist = MAX_SKY_DIST;
 
@@ -3072,7 +3081,7 @@ void Metal_SubmitSkySlot(int slot_idx, size_t task_count, float gate)
 
         gpu_direct_dispatch_params_t dp{};
         dp.task_count = static_cast<uint32_t>(task_count);
-        dp.dyn_capacity = slot.dynCap;
+        dp.dyn_capacity = g_metal.hasSwitchableShadows ? slot.dynCap : 0u;
         dp.gate = gate;
         dp.max_sky_dist = MAX_SKY_DIST;
 
