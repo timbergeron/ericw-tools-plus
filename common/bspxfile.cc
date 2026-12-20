@@ -115,9 +115,16 @@ void bspxbrushes_permodel::stream_read(std::istream &s)
     s >= numbrushes;
     s >= numfaces;
 
-    brushes.resize(numbrushes);
-    for (auto &brush : brushes) {
-        s >= brush;
+    if (!s || numbrushes < 0 || numfaces < 0) {
+        s.setstate(std::ios::failbit);
+        return;
+    }
+
+    // Don't preallocate from an unchecked lump count. A truncated model
+    // should stop at the first missing brush and allow a render-tree fallback.
+    brushes.clear();
+    for (int32_t i = 0; i < numbrushes && s; ++i) {
+        s >= brushes.emplace_back();
     }
 }
 

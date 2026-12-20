@@ -20,7 +20,7 @@ struct decomp_options
      */
     bool geometryOnly = false;
     /**
-     * If true, don't use brushes in Q2 .bsp's and instead decompile the leafs.
+     * If true, decompile leaves instead of using Q2 or BSPX brushes.
      * Intended for visualizing leafs.
      */
     bool ignoreBrushes = false;
@@ -28,7 +28,8 @@ struct decomp_options
     int hullnum = 0;
 };
 
-void DecompileBSP(const mbsp_t *bsp, const decomp_options &options, std::ofstream &file);
+void DecompileBSP(const mbsp_t *bsp, const decomp_options &options, std::ofstream &file,
+    const bspxentries_t &bspx = {});
 
 struct leaf_visualization_t
 {

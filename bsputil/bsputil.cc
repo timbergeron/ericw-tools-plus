@@ -134,12 +134,12 @@ bsputil_settings::bsputil_settings()
           [&](const std::string &name, parser_base_t &parser, settings::source src) {
               return this->load_setting(name, src);
           },
-          nullptr, "Decompile"},
+          nullptr, "Decompile geometry without texturing"},
       decompile_ignore_brushes{this, "decompile-ignore-brushes",
           [&](const std::string &name, parser_base_t &parser, settings::source src) {
               return this->load_setting(name, src);
           },
-          nullptr, "Decompile entities only"},
+          nullptr, "Decompile from leaves, ignoring Q2 and BSPX brushes"},
       decompile_hull{this, "decompile-hull",
           [&](const std::string &name, parser_base_t &parser, settings::source src) {
               return this->load_setting<settings::setting_int32>(name, parser, src, 0);
@@ -1489,7 +1489,7 @@ int bsputil_main(int _argc, const char **_argv)
             options.ignoreBrushes = ignoreBrushes;
             options.hullnum = hullnum;
 
-            DecompileBSP(&bsp, options, f);
+            DecompileBSP(&bsp, options, f, bspdata.bspx.entries);
 
             f.close();
 

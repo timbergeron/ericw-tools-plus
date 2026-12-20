@@ -109,7 +109,24 @@ Options
 
 .. option:: --decompile
 
-   Decompile *BSPFILE* to ``BSPFILE.decompile.map``.
+   Decompile *BSPFILE* to ``BSPFILE.decompile.map`` using Valve 220 texture axes.
+
+   For Quake maps built with ``qbsp -wrbrushes``, bsputil uses the BSPX
+   ``BRUSHLIST`` lump to recover brush shapes and clip brushes. It matches
+   rendered faces to brush sides to restore texture names and alignment.
+   If the list is missing or fails to account for visible geometry, bsputil
+   reconstructs that model from BSP leaves. Quake II uses its native brushes.
+
+   When reconstructing Quake models from leaves, bsputil trims compiler
+   padding and joins adjacent fragments if the result is convex and preserves
+   contents and visible texture boundaries. For brush entities it can also
+   restore a rectangular clip brush when both player collision hulls confirm
+   the same box. Other invisible clip geometry may be lost.
+
+   Compiling can discard hidden textures, brush grouping and editor data.
+   The decompiler estimates hidden textures from other sides of the brush.
+   If a rendered surface has lost its texture name, leaf reconstruction
+   uses a placeholder such as ``missing3`` and keeps the texture alignment.
 
 .. option:: --decompile-geomonly
 
@@ -117,7 +134,8 @@ Options
 
 .. option:: --decompile-ignore-brushes
 
-   Decompile *BSPFILE* to ``BSPFILE.decompile.map`` without using the Q2 brushes lump.
+   Decompile *BSPFILE* to ``BSPFILE.decompile.map`` from BSP leaves,
+   ignoring Quake II brushes and BSPX ``BRUSHLIST`` data.
 
 .. option:: --decompile-hull N
 

@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 
 #include <common/fs.hh>
+#include <common/entdata.h>
 #include <common/decompile.hh>
 #include <common/bsputils.hh>
 #include <qbsp/map.hh>
 #include <bsputil/bsputil.hh>
 
+#include <algorithm>
 #include <fstream>
 
 #include "testmaps.hh"
@@ -27,10 +29,18 @@ TEST(bsputil, q1DecompilerTest)
     auto &entity = LoadMapPath(path);
     EXPECT_EQ(entity.mapbrushes.size(), 7); // two floor brushes
 
+    for (const auto &brush : entity.mapbrushes) {
+        EXPECT_EQ(brush.faces.size(), 6); // no redundant plane left over from the floor split
+    }
+
     // qbsp the decompiled map
     const auto [bsp2, bspx2, prt2] = LoadTestmapQ1("q1_decompiler_test-decompile.map");
 
     EXPECT_EQ(bsp2.dmodels.size(), bsp.dmodels.size());
+    EXPECT_EQ(bsp2.dmodels[0].mins, bsp.dmodels[0].mins);
+    EXPECT_EQ(bsp2.dmodels[0].maxs, bsp.dmodels[0].maxs);
+    ASSERT_TRUE(prt2);
+    CheckFilled(bsp2);
     EXPECT_EQ(bsp2.dleafs.size(), bsp.dleafs.size());
     EXPECT_EQ(bsp2.dnodes.size(), bsp.dnodes.size());
 
@@ -46,6 +56,240 @@ TEST(bsputil, q1DecompilerTest)
         auto *face2_texinfo = Face_Texinfo(&bsp2, face2);
         EXPECT_EQ(face2_texinfo->vecs, face_texinfo->vecs);
     }
+}
+
+static void CheckModelFaces(const mbsp_t &bsp, const mbsp_t &rebuilt, size_t modelnum)
+{
+    const auto &model = bsp.dmodels.at(modelnum);
+    ASSERT_GT(model.numfaces, 0);
+    for (int i = 0; i < model.numfaces; ++i) {
+        const auto *face = &bsp.dfaces.at(model.firstface + i);
+        const auto *other = BSP_FindFaceAtPoint(
+            &rebuilt, &rebuilt.dmodels.at(modelnum), Face_Centroid(&bsp, face), Face_Normal(&bsp, face));
+        ASSERT_TRUE(other) << "face " << i;
+        EXPECT_EQ(Face_TextureNameView(&bsp, face), Face_TextureNameView(&rebuilt, other));
+        for (int row = 0; row < 2; ++row) {
+            EXPECT_TRUE(qv::epsilonEqual(Face_Texinfo(&bsp, face)->vecs.row(row),
+                Face_Texinfo(&rebuilt, other)->vecs.row(row), 0.0001f));
+        }
+    }
+}
+
+TEST(bsputil, decompileLeafBrushes)
+{
+    for (const auto &[stem, count] : {std::pair{"q1_detail_touching_water", 16u}, {"q1_hull_expansion", 7},
+             {"q1_missing_texture", 6}}) {
+        SCOPED_TRACE(stem);
+        const auto [bsp, bspx, prt] = LoadTestmapQ1(std::string(stem) + ".map");
+        ASSERT_FALSE(bspx.contains("BRUSHLIST"));
+        const auto name = std::string(stem) + "-decompile-leaves.map";
+        const auto path = fs::path(testmaps_dir) / name;
+        std::ofstream file(path);
+        DecompileBSP(&bsp, {}, file, bspx);
+        file.close();
+
+        // Only the recompile writes BRUSHLIST so we can count the recovered brushes.
+        const auto [rebuilt, entries, portals] = LoadTestmapQ1(name, {"-wrbrushes"});
+        ASSERT_TRUE(portals);
+        CheckFilled(rebuilt);
+        const auto result = deserialize<bspxbrushes>(entries.at("BRUSHLIST"));
+        ASSERT_EQ(result.models.size(), bsp.dmodels.size());
+        size_t brushes = 0;
+        for (size_t i = 0; i < result.models.size(); ++i) {
+            brushes += result.models[i].brushes.size();
+            CheckModelFaces(bsp, rebuilt, i);
+        }
+        EXPECT_EQ(brushes, count);
+    }
+}
+
+TEST(bsputil, decompileLeafClipBox)
+{
+    for (const auto *stem : {"q1_clip_func_wall", "q1_clip_and_solid_func_wall"}) {
+        SCOPED_TRACE(stem);
+        auto [bsp, bspx, prt] = LoadTestmapQ1(std::string(stem) + ".map");
+        ASSERT_FALSE(bspx.contains("BRUSHLIST"));
+        const auto name = std::string(stem) + "-decompile-leaves.map";
+        const auto path = fs::path(testmaps_dir) / name;
+        std::ofstream file(path);
+        DecompileBSP(&bsp, {}, file, bspx);
+        file.close();
+
+        const auto [rebuilt, entries, portals] = LoadTestmapQ1(name);
+        ASSERT_EQ(rebuilt.dmodels.size(), 2u);
+        const auto &model = bsp.dmodels.at(1);
+        const auto &other = rebuilt.dmodels.at(1);
+        EXPECT_EQ(other.mins, model.mins);
+        EXPECT_EQ(other.maxs, model.maxs);
+        if (model.numfaces) {
+            CheckModelFaces(bsp, rebuilt, 1);
+        }
+        // Sample the visible solid, the invisible shell, and both expanded hull boundaries.
+        for (int hull : {0, 1, 2}) {
+            for (double x : {31., 33., 47., 49., 70., 80., 130., 145., 161.}) {
+                const qvec3d point{x, 100, 70};
+                EXPECT_EQ(BSP_FindContentsAtPoint(&bsp, {hull}, &model, point),
+                    BSP_FindContentsAtPoint(&rebuilt, {hull}, &other, point));
+            }
+        }
+
+        auto emitsClip = [&]() {
+            file.open(path);
+            DecompileBSP(&bsp, {}, file, bspx);
+            file.close();
+            std::ifstream input(path);
+            const std::string result(std::istreambuf_iterator<char>(input), {});
+            return result.find(" clip ") != std::string::npos;
+        };
+        if (!model.numfaces) {
+            bsp.dmodels[1].headnode[0] = -1;
+            EXPECT_TRUE(emitsClip());
+        }
+        // With conflicting player hulls there is no safe box to restore.
+        bsp.dmodels[1].headnode[2] = CONTENTS_EMPTY;
+        EXPECT_FALSE(emitsClip());
+    }
+}
+
+TEST(bsputil, decompileScaledOrigin)
+{
+    auto [bsp, bspx, prt] = LoadTestmapQ1("qbsp_origin.map");
+    const auto &model = bsp.dmodels.at(1);
+    // Give the rotating model independent, non-unit U and V scales.
+    for (int i = 0; i < model.numfaces; ++i) {
+        auto &face = bsp.dfaces.at(model.firstface + i);
+        auto ti = *Face_Texinfo(&bsp, &face);
+        for (int axis = 0; axis < 3; ++axis) {
+            ti.vecs.at(0, axis) *= 0.5f;
+            ti.vecs.at(1, axis) *= 2.0f;
+        }
+        face.texinfo = bsp.texinfo.size();
+        bsp.texinfo.push_back(ti);
+    }
+
+    auto entities = EntData_Parse(bsp);
+    auto &fan = entities.at(3);
+    ASSERT_EQ(fan.get("model"), "*1");
+    ASSERT_EQ(fan.get("origin"), "216 -216 340");
+    for (const auto *lastKey : {"model", "origin"}) {
+        SCOPED_TRACE(lastKey);
+        const auto value = fan.get(lastKey);
+        fan.remove(lastKey);
+        fan.set(lastKey, value);
+        bsp.dentdata = EntData_Write(entities);
+
+        const auto name = "qbsp_origin-decompile.map";
+        std::ofstream file(fs::path(testmaps_dir) / name);
+        DecompileBSP(&bsp, {}, file);
+        file.close();
+
+        const auto [rebuilt, entries, portals] = LoadTestmapQ1(name);
+        EXPECT_EQ(EntData_Parse(rebuilt).at(3).get_vec3f("origin"), qvec3f(216, -216, 340));
+        CheckModelFaces(bsp, rebuilt, 1);
+    }
+}
+
+TEST(bsputil, decompileBrushList)
+{
+    for (const auto *stem : {"q1_decompiler_test", "q1_clip_and_solid_func_wall", "q1_hull_expansion",
+             "q1_water_subdivision", "qbsp_origin"}) {
+        SCOPED_TRACE(stem);
+        const auto [bsp, bspx, prt] = LoadTestmapQ1(std::string(stem) + ".map", {"-wrbrushes"});
+        const auto name = std::string(stem) + "-decompile-brushes.map";
+        std::ofstream file(fs::path(testmaps_dir) / name);
+        DecompileBSP(&bsp, {}, file, bspx);
+        file.close();
+
+        const auto [rebuilt, entries, portals] = LoadTestmapQ1(name, {"-wrbrushes"});
+        const auto original = deserialize<bspxbrushes>(bspx.at("BRUSHLIST"));
+        const auto result = deserialize<bspxbrushes>(entries.at("BRUSHLIST"));
+        ASSERT_EQ(result.models.size(), original.models.size());
+        for (size_t i = 0; i < original.models.size(); ++i) {
+            SCOPED_TRACE(i);
+            const auto &before = original.models[i].brushes;
+            const auto &after = result.models[i].brushes;
+            ASSERT_EQ(after.size(), before.size());
+            for (size_t j = 0; j < before.size(); ++j) {
+                EXPECT_EQ(after[j].contents, before[j].contents);
+                EXPECT_TRUE(qv::epsilonEqual(after[j].bounds.mins(), before[j].bounds.mins(), 0.001f));
+                EXPECT_TRUE(qv::epsilonEqual(after[j].bounds.maxs(), before[j].bounds.maxs(), 0.001f));
+                EXPECT_EQ(after[j].faces.size(), before[j].faces.size());
+            }
+            CheckModelFaces(bsp, rebuilt, i);
+        }
+    }
+}
+
+TEST(bsputil, decompileBrushListFallback)
+{
+    auto [bsp, bspx, prt] = LoadTestmapQ1("q1_decompiler_test.map", {"-wrbrushes"});
+    auto decompile = [&](const bspxentries_t &entries, decomp_options options = {}) {
+        const auto path = fs::path(testmaps_dir) / "q1_decompiler_test-decompile-fallback.map";
+        std::ofstream file(path);
+        DecompileBSP(&bsp, options, file, entries);
+        file.close();
+        std::ifstream input(path);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+
+    const auto fromLeaves = decompile({});
+    EXPECT_NE(fromLeaves, decompile(bspx));
+    EXPECT_EQ(decompile({}, {.ignoreBrushes = true}), decompile(bspx, {.ignoreBrushes = true}));
+    EXPECT_EQ(decompile({}, {.geometryOnly = true}), decompile(bspx, {.geometryOnly = true}));
+
+    // A valid collision model missing one of the floor brushes must not leave a hole.
+    auto &bytes = bspx.at("BRUSHLIST");
+    auto list = deserialize<bspxbrushes>(bytes);
+    list.models.at(0).brushes.pop_back();
+    std::ostringstream stream;
+    stream << endianness<std::endian::little>;
+    stream <= list;
+    bytes = StringToVector(stream.str());
+    EXPECT_EQ(fromLeaves, decompile(bspx));
+
+    bytes.resize(10); // truncated model header
+    EXPECT_EQ(fromLeaves, decompile(bspx));
+}
+
+TEST(bsputil, decompileBrushListGrid)
+{
+    const auto [bsp, bspx, prt] = LoadTestmapQ1("q1_rocks_structural.map", {"-wrbrushes"});
+    const auto path = fs::path(testmaps_dir) / "q1_rocks_structural-decompile.map";
+    std::ofstream file(path);
+    DecompileBSP(&bsp, {}, file, bspx);
+    file.close();
+
+    const auto &world = LoadMapPath(path);
+    ASSERT_EQ(world.mapbrushes.size(), 18);
+    for (size_t i = 0; i < world.mapbrushes.size(); ++i) {
+        // Six room walls and twelve tetrahedra. Collision bevels are not map faces.
+        const auto &brush = world.mapbrushes[i];
+        EXPECT_EQ(brush.faces.size(), i < 6 ? 6 : 4);
+        for (const auto &face : brush.faces) {
+            for (const auto &point : face.planepts) {
+                EXPECT_EQ(point, qv::floor(point));
+            }
+        }
+    }
+}
+
+TEST(bsputil, decompileQ2Skip)
+{
+    const auto [bsp, bspx, prt] = LoadTestmapQ2("q2_light_flush.map");
+    const auto name = "q2_light_flush-decompile.map";
+    std::ofstream file(fs::path(testmaps_dir) / name);
+    DecompileBSP(&bsp, {}, file, bspx);
+    file.close();
+
+    const auto [rebuilt, entries, portals] = LoadTestmapQ2(name);
+    auto countSkip = [](const mbsp_t &map) {
+        return std::ranges::count_if(map.dbrushsides, [&](const auto &side) {
+            const auto *ti = BSP_GetTexinfo(&map, side.texinfo);
+            return ti && ti->texturename == "e1u1/skip";
+        });
+    };
+    ASSERT_GT(countSkip(bsp), 0);
+    EXPECT_EQ(countSkip(rebuilt), countSkip(bsp));
 }
 
 TEST(bsputil, extractTextures)
