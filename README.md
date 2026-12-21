@@ -49,24 +49,48 @@ to build without Metal on macOS, pass `-DENABLE_METAL=OFF` to CMake.
 
 ### `light`: CPU optimizations & Metal GPU wavefront backend (`-gpu`)
 
-- **Metal GPU raytracing (`-gpu` or `LIGHT_FORCE_GPU=1`, macOS / Apple Silicon)**:
-  - Hardware-accelerated `MTLAccelerationStructure` wavefront raytracing for direct entity lights, sky/sun, ambient occlusion (`-dirt`), surface/emissive lights (`-emissivequality`), multi-bounce indirect lighting (`-bounce`), and lightgrids (`-lightgrid`, `-lightgrid_format lightgrids`).
-  - Indirect bounce decimation, spatial clustering, and backface/range culling on the GPU pipeline.
 - **CPU Embree optimizations**:
-  - BVH/spatial light culling, Embree packet ray batching, and reduced per-sample overhead in `ltface` and `trace_embree`.
-- **Measured benchmark (Apple M1 Pro)**:
-  - Full production compile of `ad_sepulcher.bsp` (`-gpu -extra4 -bounce 2 -emissivequality high -soft 4 -lightgrid -lightgrid_format lightgrids`): **`100.89s`** (down from `426.8s` on the initial Metal backend; upstream CPU takes ~2 hours on a 32-core Ryzen 7950X).
-  - Verified against `47/47` `light` unit tests under `LIGHT_FORCE_GPU=1`.
+  - Embree 4 native-width SIMD ray packets & SBVH spatial splits (`trace_embree.cc`), BVH/spatial light culling, and multithreaded/cache-friendly `CalculateVertexNormals` (`12.8×`), `MakeFaceCache` (`12.6×`), `CreateLightmapSurfaces` (`20.6×`), and `Post-Processing` (`58.5×`).
+- **Metal GPU raytracing (`-gpu` or `LIGHT_FORCE_GPU=1`, macOS / Apple Silicon)**:
+  - Unified `MTLPrimitiveAccelerationStructure` + `MTLIntersectionFunctionTable` with full `Embree_FilterFuncN` parity (`channelmask`, `shadowworldonly`, `shadowself`, `switchableshadow`, alpha-tested `{` fences, glass tinting/opacity).
+  - GPU wavefront raytracing for direct entity lights, sky/sun, ambient occlusion (`-dirt`), surface/emissive lights (`-emissivequality`), multi-bounce Lightcuts indirect lighting (`-bounce`), and 6-sided directional `LIGHTGRIDS` (`-lightgrid`, `-lightgrid_format lightgrids`).
+  - Luxel-rate decimated indirect bounce (`-extra 2` / `-extra 4`; opt-out via `LIGHT_GPU_BOUNCE_FULL=1`), exact-normal spatial cluster batching (bounce & LightGrid), sky-leaf PVS culling (opt-out via `LIGHT_GPU_NO_SKY_PVS=1`), and tight entity AABB + spotlight cone culling.
+  - Verified against `47/47` Metal GPU `light` unit tests (`LIGHT_FORCE_GPU=1`).
+- **Measured benchmarks (Apple M1 Pro)**:
+
+| Map & Flags | Upstream CPU | Optimized CPU | Metal GPU (`-gpu`) | Speedup vs Upstream |
+|---|---:|---:|---:|---:|
+| `ad_tears.bsp` (`-extra -dirt`, 194k faces, 2.88B rays) | `123.89s` | `60.08s` (`2.06×`) | **`20.93s`** | **5.92×** |
+| `ad_akalakha.bsp` (`-extra4 -bounce 1`, 24.6k faces, 3.52B rays) | `93.42s` | `43.67s` (`2.14×`) | **`13.93s`** | **6.71×** |
+| `ad_akalakha.bsp` (`-extra4 -bounce 2 -emissivequality high -soft 4`) | — | — | **`5.14s`** (initial Metal: `23.20s`, **4.51×** faster) | — |
+| `ad_sepulcher.bsp` (full production `-bounce 2 -emissivequality high -extra4 -soft 4 -lightgrid -lightgrid_format lightgrids`, 181k faces, 34.9M samples, 525k grid pts) | `~7,200s` (~2h, 32-core 7950X ref) | — | **`100.89s`** (initial Metal: `426.8s`, **4.23×** faster) | **~71×** |
+
+Stage-by-stage Metal GPU speedup on `ad_sepulcher.bsp` (initial Metal `13deaa68` → current `13bc8e41`):
+- Direct Dirt (`1.68B` rays): `5.65s` → **`5.19s`** (`1.09×`)
+- Direct Entity (`3,377` lights): `18.88s` → **`15.98s`** (`1.18×`)
+- Direct Sky (`64` suns, sky PVS culling): `8.15s` → **`4.51s`** (`1.81×`)
+- Indirect Bounce Pass 0: `198.49s` → **`27.76s`** (**`7.15×`**)
+- Indirect Bounce Pass 1: `153.76s` → **`21.53s`** (**`7.14×`**)
+- Directional `LIGHTGRIDS` (`525k` active pts): `32.34s` → **`14.89s`** (**`2.17×`**)
 
 ```bash
 # Example: high-quality Metal GPU light compile on macOS
-./light/light -gpu -extra4 -bounce 2 -emissivequality high -soft 4 -lightgrid -lightgrid_format lightgrids mymap.bsp
+./light/light -gpu -world_units_per_luxel 16 -bounce 2 -novanilla -emissivequality high -nocolor -bspxhdr -extra4 -soft 4 -lightgrid -lightgrid_format lightgrids mymap.bsp
 ```
 
 ### `vis`: CPU optimizations & Metal GPU acceleration (`-gpu`)
 
-- **CPU optimizations**: Faster bitset operations (`leafbits.hh`), portal flow/clipping hot-path tuning, and reduced synchronization overhead in `flow.cc` and `vis.cc`.
-- **Metal GPU backend (`-gpu`, macOS)**: Optional Metal compute acceleration (`vis_metal.mm`) for early visibility passes.
+- **CPU algorithmic & SIMD optimizations**:
+  - 16-byte-aligned 64-bit `leafbits_t` with ARM64 NEON active-range bitset intersection/popcount, zero-alloc per-thread `tls_scratch` slab, and `O(1)` bucketed portal queue (fixing upstream's `PortalCompleted()` `src_leaf` bug and removing lock contention).
+  - Complete separator caching (`separators_cached[2]`), convex-polygon 2-neighbor fast path in `ClipToSeparators`, single-target non-recursive fast path in `RecursiveLeafFlow`, and sparse `incoming_portals` iteration in `TargetChecks`.
+- **Metal GPU backend (`-gpu`, macOS)**:
+  - Stage 1 coalesced `simd_or` GPU `BasePortalVis`, Stage 2 2-pass symmetrized GPU `PassageVis` with threadgroup-cached frustum planes overlapped with TBB flood, plus per-edge `g_passage_table` and `portalsee_sym` pruning in Full Vis.
+- **Measured benchmarks (Apple M1 Pro)**:
+
+| Map | Upstream `vis` | Optimized CPU `vis` | Metal `vis -gpu` | Speedup vs Upstream |
+|---|---:|---:|---:|---:|
+| `base1.bsp` (1,913 clusters / 5,795 portals) | `4.01s` (`11.58M` chains) | `2.79s` (`1.44×`) | **`2.61s`** (`6.37M` chains) | **1.54×** |
+| `e3m4_heavy.bsp` (6,667 clusters / 20,644 portals) | `74.15s` (`185.34M` chains) | `51.73s` (`1.43×`) | **`35.07s`** (`92.36M` chains, Full Vis `2.50×`) | **2.11×** |
 
 ```bash
 # Example: Metal GPU vis compile on macOS
