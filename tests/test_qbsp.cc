@@ -408,6 +408,40 @@ TEST(qbsp, emptyBrush)
     ASSERT_EQ(6, worldspawn.mapbrushes[1].faces.size());
 }
 
+TEST(qbsp, degenerateBrushUnderTwoPlanes)
+{
+    // Regression test: a brush whose faces all collapse to a single unique plane
+    // (faces.size() < 2) previously underflowed `faces.size() - 2` in GetBrushExtents
+    // and hung forever.
+    const char *map_with_coplanar_brush = R"(
+    {
+        "classname" "worldspawn"
+        {
+            ( 0 0 0 ) ( 0 64 0 ) ( 64 0 0 ) skip 0 0 0 1 1
+            ( 0 0 0 ) ( 0 128 0 ) ( 128 0 0 ) skip 0 0 0 1 1
+            ( 16 16 0 ) ( 16 64 0 ) ( 64 16 0 ) skip 0 0 0 1 1
+        }
+        {
+            ( 0 0 0 ) ( 0 64 0 ) ( 64 0 0 ) skip 0 0 0 1 1
+            ( 0 0 64 ) ( 64 0 64 ) ( 0 64 64 ) skip 0 0 0 1 1
+        }
+    }
+    )";
+
+    mapentity_t &worldspawn = LoadMap(map_with_coplanar_brush);
+    ASSERT_EQ(2, worldspawn.mapbrushes.size());
+    EXPECT_EQ(1, worldspawn.mapbrushes[0].faces.size());
+    EXPECT_EQ(2, worldspawn.mapbrushes[1].faces.size());
+    EXPECT_TRUE(std::isfinite(qbsp_options.worldextent.value()));
+    EXPECT_GT(qbsp_options.worldextent.value(), 0.0);
+
+    auto *game = bspver_q1.game;
+    for (auto &mb : worldspawn.mapbrushes) {
+        auto brush = LoadBrush(worldspawn, mb, game->create_contents_from_native(CONTENTS_SOLID), 0, std::nullopt);
+        EXPECT_FALSE(brush.has_value());
+    }
+}
+
 /**
  * Test that this skip face gets auto-corrected.
  */

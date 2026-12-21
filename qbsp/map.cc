@@ -2526,14 +2526,14 @@ GetBrushExtents
 inline double GetBrushExtents(const mapbrush_t &hullbrush)
 {
     double extents = -std::numeric_limits<double>::infinity();
+    const size_t num_faces = hullbrush.faces.size();
+    if (num_faces < 3) {
+        return extents;
+    }
 
-    for (int32_t i = 0; i < hullbrush.faces.size() - 2; i++) {
-        for (int32_t j = i; j < hullbrush.faces.size() - 1; j++) {
-            for (int32_t k = j; k < hullbrush.faces.size(); k++) {
-                if (i == j || j == k || k == i) {
-                    continue;
-                }
-
+    for (size_t i = 0; i + 2 < num_faces; i++) {
+        for (size_t j = i + 1; j + 1 < num_faces; j++) {
+            for (size_t k = j + 1; k < num_faces; k++) {
                 auto &fi = hullbrush.faces[i];
                 auto &fj = hullbrush.faces[j];
                 auto &fk = hullbrush.faces[k];
@@ -2545,7 +2545,7 @@ inline double GetBrushExtents(const mapbrush_t &hullbrush)
                     continue;
                 }
 
-                for (int32_t m = 0; m < hullbrush.faces.size(); m++) {
+                for (size_t m = 0; m < num_faces; m++) {
                     if (hullbrush.faces[m].get_plane().distance_to(*vertex) > NORMAL_EPSILON) {
                         legal = false;
                         break;
@@ -2593,7 +2593,9 @@ void CalculateWorldExtent(void)
         }
     }
 
-    qbsp_options.worldextent.set_value(ceil((extents + hull_extents) * 2) + SIDESPACE, settings::source::GAME_TARGET);
+    const double base_extents = std::isfinite(extents.load()) ? extents.load() : 0.0;
+    qbsp_options.worldextent.set_value(
+        ceil((base_extents + hull_extents) * 2) + SIDESPACE, settings::source::GAME_TARGET);
 
     logging::print("INFO: world extents calculated to {} units\n", qbsp_options.worldextent.value());
 }
