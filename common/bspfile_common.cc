@@ -758,6 +758,20 @@ void content_stats_t::count_contents_in_stats(contentflags_t contents)
     ++total_brushes;
 }
 
+void content_stats_t::add_counts(const std::unordered_map<contents_t, size_t> &local_counts, size_t local_total)
+{
+    if (local_total == 0) {
+        return;
+    }
+    {
+        std::unique_lock lock(stat_mutex);
+        for (const auto &[bits, cnt] : local_counts) {
+            native_types[bits] += cnt;
+        }
+    }
+    total_brushes += local_total;
+}
+
 void content_stats_t::print_content_stats(const char *what) const
 {
     logging::stat_tracker_t stat_print;

@@ -33,6 +33,9 @@
 #include <common/prtfile.hh>
 
 #include "tbb/task_group.h"
+#include "tbb/parallel_for.h"
+#include "tbb/blocked_range.h"
+#include "tbb/enumerable_thread_specific.h"
 #include "common/vectorutils.hh"
 
 contentflags_t ClusterContents(const node_t *node)
@@ -118,7 +121,7 @@ MakeHeadnodePortals
 The created portals will face the global outside_node
 ================
 */
-std::list<buildportal_t> MakeHeadnodePortals(tree_t &tree)
+std::vector<buildportal_t> MakeHeadnodePortals(tree_t &tree)
 {
     int i, j, n;
     std::array<buildportal_t, 6> portals{};
@@ -174,8 +177,13 @@ std::list<buildportal_t> MakeHeadnodePortals(tree_t &tree)
         }
     }
 
-    // move into std::list
-    return {std::make_move_iterator(portals.begin()), std::make_move_iterator(portals.end())};
+    // move into std::vector
+    std::vector<buildportal_t> out;
+    out.reserve(6);
+    for (auto &p : portals) {
+        out.push_back(std::move(p));
+    }
+    return out;
 }
 
 //============================================================================
@@ -190,24 +198,30 @@ Creates a winding from the given node plane, clipped by all parent nodes.
 constexpr double BASE_WINDING_EPSILON = 0.001;
 constexpr double SPLIT_WINDING_EPSILON = 0.001;
 
-static std::optional<winding_t> BaseWindingForNode(const node_t *node)
+using portal_stack_winding_storage_t = polylib::winding_storage_hybrid_t<double, polylib::STACK_POINTS_ON_WINDING>;
+using portal_stack_winding_t = polylib::winding_base_t<portal_stack_winding_storage_t>;
+
+static bool BaseWindingForNode(const node_t *node, portal_stack_winding_t &w)
 {
-    std::optional<winding_t> w = BaseWindingForPlane<winding_t>(node->get_nodedata()->get_plane());
+    w = BaseWindingForPlane<portal_stack_winding_t>(node->get_nodedata()->get_plane());
 
-    // clip by all the parents
-    for (auto *np = node->parent; np && w;) {
-
+    // clip by all the parents in-place (zero copy when unsplit)
+    for (auto *np = node->parent; np;) {
+        bool alive;
         if (np->get_nodedata()->children[0] == node) {
-            w = w->clip_front(np->get_nodedata()->get_plane().get_plane(), BASE_WINDING_EPSILON, false);
+            alive = w.clip_front_in_place(np->get_nodedata()->get_plane().get_plane(), BASE_WINDING_EPSILON, false);
         } else {
-            w = w->clip_back(np->get_nodedata()->get_plane().get_plane(), BASE_WINDING_EPSILON, false);
+            alive = w.clip_back_in_place(np->get_nodedata()->get_plane().get_plane(), BASE_WINDING_EPSILON, false);
+        }
+        if (!alive) {
+            return false;
         }
 
         node = np;
         np = np->parent;
     }
 
-    return w;
+    return true;
 }
 
 /*
@@ -220,15 +234,15 @@ portals in the node.
 ==================
 */
 static std::optional<buildportal_t> MakeNodePortal(
-    node_t *node, const std::list<buildportal_t> &boundary_portals, portalstats_t &stats)
+    node_t *node, const std::vector<buildportal_t> &boundary_portals, portalstats_t &stats)
 {
-    auto w = BaseWindingForNode(node);
+    portal_stack_winding_t w;
+    if (!BaseWindingForNode(node, w)) {
+        return std::nullopt;
+    }
 
-    // clip the portal by all the other portals in the node
+    // clip the portal by all the other portals in the node in-place
     for (auto &p : boundary_portals) {
-        if (!w) {
-            break;
-        }
         qplane3d plane;
 
         if (p.nodes[0] == node) {
@@ -240,14 +254,12 @@ static std::optional<buildportal_t> MakeNodePortal(
         }
 
         // fixme-brushbsp: magic number
-        w = w->clip_front(plane, 0.1, false);
+        if (!w.clip_front_in_place(plane, 0.1, false)) {
+            return std::nullopt;
+        }
     }
 
-    if (!w) {
-        return std::nullopt;
-    }
-
-    if (WindingIsTiny(*w)) {
+    if (WindingIsTiny(w)) {
         stats.c_tinyportals++;
         return std::nullopt;
     }
@@ -257,7 +269,11 @@ static std::optional<buildportal_t> MakeNodePortal(
     buildportal_t new_portal{};
     new_portal.plane = nodedata->get_plane();
     new_portal.onnode = node;
-    new_portal.winding = std::move(*w);
+    winding_t heap_w(w.size());
+    for (size_t k = 0; k < w.size(); ++k) {
+        heap_w[k] = w[k];
+    }
+    new_portal.winding = std::move(heap_w);
     new_portal.nodes = nodedata->children;
     return std::move(new_portal);
 }
@@ -270,8 +286,8 @@ Move or split the portals that bound node so that the node's
 children have portals instead of node.
 ==============
 */
-static twosided<std::list<buildportal_t>> SplitNodePortals(
-    const node_t *node, std::list<buildportal_t> boundary_portals, portalstats_t &stats)
+static twosided<std::vector<buildportal_t>> SplitNodePortals(
+    const node_t *node, std::vector<buildportal_t> boundary_portals, portalstats_t &stats)
 {
     auto *nodedata = node->get_nodedata();
 
@@ -279,7 +295,9 @@ static twosided<std::list<buildportal_t>> SplitNodePortals(
     node_t *f = nodedata->children[0];
     node_t *b = nodedata->children[1];
 
-    twosided<std::list<buildportal_t>> result;
+    twosided<std::vector<buildportal_t>> result;
+    result.front.reserve(boundary_portals.size());
+    result.back.reserve(boundary_portals.size());
 
     for (auto &p : boundary_portals) {
         // which side of p `node` is on
@@ -297,7 +315,7 @@ static twosided<std::list<buildportal_t>> SplitNodePortals(
         //
         // cut the portal into two portals, one on each side of the cut plane
         //
-        auto [frontwinding, backwinding] = p.winding.clip(plane, SPLIT_WINDING_EPSILON, true);
+        auto [frontwinding, backwinding] = p.winding.clip_move(plane, SPLIT_WINDING_EPSILON, true);
 
         if (frontwinding && WindingIsTiny(*frontwinding)) {
             frontwinding = {};
@@ -314,6 +332,7 @@ static twosided<std::list<buildportal_t>> SplitNodePortals(
         }
 
         if (!frontwinding) {
+            p.winding = std::move(*backwinding);
             if (side == SIDE_FRONT)
                 p.nodes = {b, other_node};
             else
@@ -323,6 +342,7 @@ static twosided<std::list<buildportal_t>> SplitNodePortals(
             continue;
         }
         if (!backwinding) {
+            p.winding = std::move(*frontwinding);
             if (side == SIDE_FRONT)
                 p.nodes = {f, other_node};
             else
@@ -361,10 +381,8 @@ static twosided<std::list<buildportal_t>> SplitNodePortals(
 MakePortalsFromBuildportals
 ================
 */
-void MakePortalsFromBuildportals(tree_t &tree, std::list<buildportal_t> &buildportals)
+void MakePortalsFromBuildportals(tree_t &tree, std::vector<buildportal_t> &buildportals)
 {
-    tree.portals.reserve(buildportals.size());
-
     for (auto &buildportal : buildportals) {
         portal_t *new_portal = tree.create_portal();
         new_portal->plane = buildportal.plane;
@@ -382,18 +400,34 @@ CalcNodeBounds
 inline void CalcNodeBounds(node_t *node)
 {
     // calc mins/maxs for both leafs and nodes
-    node->bounds = aabb3d{};
+    double minx = VECT_MAX, miny = VECT_MAX, minz = VECT_MAX;
+    double maxx = -VECT_MAX, maxy = -VECT_MAX, maxz = -VECT_MAX;
 
     for (portal_t *p = node->portals; p;) {
         int s = (p->nodes[1] == node);
-        for (auto &point : p->winding) {
-            node->bounds += point;
+        const size_t n = p->winding.size();
+        for (size_t k = 0; k < n; ++k) {
+            const qvec3d &point = p->winding[k];
+            if (point[0] < minx)
+                minx = point[0];
+            if (point[0] > maxx)
+                maxx = point[0];
+            if (point[1] < miny)
+                miny = point[1];
+            if (point[1] > maxy)
+                maxy = point[1];
+            if (point[2] < minz)
+                minz = point[2];
+            if (point[2] > maxz)
+                maxz = point[2];
         }
         p = p->next[s];
     }
+
+    node->bounds = aabb3d({minx, miny, minz}, {maxx, maxy, maxz});
 }
 
-static void CalcTreeBounds_r(node_t *node, logging::percent_clock &clock)
+static void CalcTreeBounds_r(node_t *node, logging::percent_clock &clock, int depth = 0)
 {
     if (node->is_leaf()) {
         clock();
@@ -401,10 +435,15 @@ static void CalcTreeBounds_r(node_t *node, logging::percent_clock &clock)
     } else {
         auto *nodedata = node->get_nodedata();
 
-        tbb::task_group g;
-        g.run([&]() { CalcTreeBounds_r(nodedata->children[0], clock); });
-        g.run([&]() { CalcTreeBounds_r(nodedata->children[1], clock); });
-        g.wait();
+        if (depth < 9) {
+            tbb::task_group g;
+            g.run([&]() { CalcTreeBounds_r(nodedata->children[0], clock, depth + 1); });
+            g.run([&]() { CalcTreeBounds_r(nodedata->children[1], clock, depth + 1); });
+            g.wait();
+        } else {
+            CalcTreeBounds_r(nodedata->children[0], clock, depth + 1);
+            CalcTreeBounds_r(nodedata->children[1], clock, depth + 1);
+        }
 
         node->bounds = nodedata->children[0]->bounds + nodedata->children[1]->bounds;
     }
@@ -425,37 +464,154 @@ static void CalcTreeBounds_r(node_t *node, logging::percent_clock &clock)
     }
 }
 
+static inline void AddPortalToNodeAtomic(node_t *n, portal_t *p, int side)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    portal_t *old = __atomic_load_n(&n->portals, __ATOMIC_RELAXED);
+    do {
+        p->next[side] = old;
+    } while (!__atomic_compare_exchange_n(&n->portals, &old, p, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+#else
+    std::atomic_ref<portal_t *> head(n->portals);
+    portal_t *old = head.load(std::memory_order_relaxed);
+    do {
+        p->next[side] = old;
+    } while (!head.compare_exchange_weak(old, p, std::memory_order_release, std::memory_order_relaxed));
+#endif
+}
+
 /*
 ==================
-ClipNodePortalToTree_r
+ClipSinglePortalToTree_r
 
-Given portals which are connected to `node` on one side,
-descends the tree, splitting the portals as needed until they are connected to leaf nodes.
-
-The other side of the portals will remain untouched.
+Zero-allocation single-portal descent down `node`: avoids constructing
+temporary std::vector<buildportal_t> pairs at every internal tree node.
 ==================
 */
-static std::list<buildportal_t> ClipNodePortalsToTree_r(
-    node_t *node, portaltype_t type, std::list<buildportal_t> portals, portalstats_t &stats)
+template<typename EmitFn>
+static void ClipSinglePortalToTree_r(
+    node_t *node, portaltype_t type, buildportal_t p, portalstats_t &stats, EmitFn &emit)
 {
-    if (portals.empty()) {
-        return portals;
+    for (;;) {
+        if (node->is_leaf() || (type == portaltype_t::VIS && node->get_nodedata()->detail_separator)) {
+            emit(std::move(p));
+            return;
+        }
+
+        auto *nodedata = node->get_nodedata();
+        const auto &plane = nodedata->get_plane();
+        node_t *f = nodedata->children[0];
+        node_t *b = nodedata->children[1];
+
+        planeside_t side;
+        if (p.nodes[SIDE_FRONT] == node)
+            side = SIDE_FRONT;
+        else if (p.nodes[SIDE_BACK] == node)
+            side = SIDE_BACK;
+        else
+            FError("CutNodePortals_r: mislinked portal");
+
+        node_t *other_node = p.nodes[!side];
+
+        auto [frontwinding, backwinding] = p.winding.clip_move(plane, SPLIT_WINDING_EPSILON, true);
+
+        if (frontwinding && WindingIsTiny(*frontwinding)) {
+            frontwinding = {};
+            stats.c_tinyportals++;
+        }
+        if (backwinding && WindingIsTiny(*backwinding)) {
+            backwinding = {};
+            stats.c_tinyportals++;
+        }
+
+        if (!frontwinding && !backwinding) {
+            return;
+        }
+
+        if (!frontwinding) {
+            p.winding = std::move(*backwinding);
+            p.nodes = (side == SIDE_FRONT) ? twosided<node_t *>{b, other_node} : twosided<node_t *>{other_node, b};
+            node = b;
+            continue;
+        }
+        if (!backwinding) {
+            p.winding = std::move(*frontwinding);
+            p.nodes = (side == SIDE_FRONT) ? twosided<node_t *>{f, other_node} : twosided<node_t *>{other_node, f};
+            node = f;
+            continue;
+        }
+
+        // Split: recurse on front, tail-loop on back
+        buildportal_t back_portal{};
+        back_portal.plane = p.plane;
+        back_portal.onnode = p.onnode;
+        back_portal.winding = std::move(*backwinding);
+        back_portal.nodes =
+            (side == SIDE_FRONT) ? twosided<node_t *>{b, other_node} : twosided<node_t *>{other_node, b};
+
+        p.winding = std::move(*frontwinding);
+        p.nodes = (side == SIDE_FRONT) ? twosided<node_t *>{f, other_node} : twosided<node_t *>{other_node, f};
+
+        ClipSinglePortalToTree_r(f, type, std::move(p), stats, emit);
+        p = std::move(back_portal);
+        node = b;
     }
+}
+
+using portal_ets_t = tbb::enumerable_thread_specific<std::vector<buildportal_t>>;
+using direct_portal_ets_t = tbb::enumerable_thread_specific<std::deque<portal_t>>;
+
+template<typename SinkFn>
+static void MakeTreePortals_impl(node_t *node, portaltype_t type, std::vector<buildportal_t> boundary_portals,
+    portalstats_t &stats, logging::percent_clock &clock, SinkFn &sink_fn, int depth)
+{
+    clock();
+
     if (node->is_leaf() || (type == portaltype_t::VIS && node->get_nodedata()->detail_separator)) {
-        return portals;
+        auto emit = sink_fn();
+        for (auto &p : boundary_portals) {
+            emit(std::move(p));
+        }
+        return;
     }
+
+    // make the node portal before we move out the boundary_portals
+    std::optional<buildportal_t> nodeportal = MakeNodePortal(node, boundary_portals, stats);
+
+    auto boundary_portals_split = SplitNodePortals(node, std::move(boundary_portals), stats);
     auto *nodedata = node->get_nodedata();
 
-    auto boundary_portals_split = SplitNodePortals(node, std::move(portals), stats);
+    auto clip_nodeportal = [&](buildportal_t np) {
+        auto emit = sink_fn();
+        auto emit_second = [&](buildportal_t hp) {
+            ClipSinglePortalToTree_r(nodedata->children[1], type, std::move(hp), stats, emit);
+        };
+        ClipSinglePortalToTree_r(nodedata->children[0], type, std::move(np), stats, emit_second);
+    };
 
-    auto front_fragments =
-        ClipNodePortalsToTree_r(nodedata->children[0], type, std::move(boundary_portals_split.front), stats);
-    auto back_fragments =
-        ClipNodePortalsToTree_r(nodedata->children[1], type, std::move(boundary_portals_split.back), stats);
-
-    std::list<buildportal_t> merged_result = std::move(front_fragments);
-    merged_result.splice(merged_result.end(), back_fragments);
-    return merged_result;
+    if (depth < 10) {
+        tbb::task_group g;
+        g.run([&]() {
+            MakeTreePortals_impl(
+                nodedata->children[0], type, std::move(boundary_portals_split.front), stats, clock, sink_fn, depth + 1);
+        });
+        g.run([&]() {
+            MakeTreePortals_impl(
+                nodedata->children[1], type, std::move(boundary_portals_split.back), stats, clock, sink_fn, depth + 1);
+        });
+        if (nodeportal) {
+            g.run([&]() { clip_nodeportal(std::move(*nodeportal)); });
+        }
+        g.wait();
+    } else {
+        MakeTreePortals_impl(
+            nodedata->children[0], type, std::move(boundary_portals_split.front), stats, clock, sink_fn, depth + 1);
+        MakeTreePortals_impl(
+            nodedata->children[1], type, std::move(boundary_portals_split.back), stats, clock, sink_fn, depth + 1);
+        if (nodeportal) {
+            clip_nodeportal(std::move(*nodeportal));
+        }
+    }
 }
 
 /*
@@ -465,58 +621,28 @@ MakeTreePortals_r
 Given the list of portals bounding `node`, returns the portal list for a fully-portalized `node`.
 ==================
 */
-std::list<buildportal_t> MakeTreePortals_r(node_t *node, portaltype_t type, std::list<buildportal_t> boundary_portals,
-    portalstats_t &stats, logging::percent_clock &clock)
+std::vector<buildportal_t> MakeTreePortals_r(node_t *node, portaltype_t type,
+    std::vector<buildportal_t> boundary_portals, portalstats_t &stats, logging::percent_clock &clock)
 {
-    clock();
+    portal_ets_t ets_out;
+    auto sink_fn = [&]() {
+        auto &vec = ets_out.local();
+        return [&vec](buildportal_t p) { vec.push_back(std::move(p)); };
+    };
+    MakeTreePortals_impl(node, type, std::move(boundary_portals), stats, clock, sink_fn, 0);
 
-    if (node->is_leaf() || (type == portaltype_t::VIS && node->get_nodedata()->detail_separator)) {
-        return boundary_portals;
+    size_t total = 0;
+    for (const auto &v : ets_out) {
+        total += v.size();
     }
-
-    // make the node portal before we move out the boundary_portals
-    std::optional<buildportal_t> nodeportal = MakeNodePortal(node, boundary_portals, stats);
-
-    // parallel part: split boundary_portals between the front and back, and obtain the fully
-    // portalized front/back sides in parallel
-
-    auto boundary_portals_split = SplitNodePortals(node, std::move(boundary_portals), stats);
-
-    std::list<buildportal_t> result_portals_front, result_portals_back;
-
-    auto *nodedata = node->get_nodedata();
-
-    tbb::task_group g;
-    g.run([&]() {
-        result_portals_front =
-            MakeTreePortals_r(nodedata->children[0], type, std::move(boundary_portals_split.front), stats, clock);
-    });
-    g.run([&]() {
-        result_portals_back =
-            MakeTreePortals_r(nodedata->children[1], type, std::move(boundary_portals_split.back), stats, clock);
-    });
-    g.wait();
-
-    // sequential part: push the nodeportal down each side of the bsp so it connects leafs
-
-    std::list<buildportal_t> result_portals_onnode;
-
-    if (nodeportal) {
-        // to start with, `nodeportal` is a portal between node->children[0] and node->children[1]
-
-        // these portal fragments have node->children[1] on one side, and the leaf nodes from
-        // node->children[0] on the other side
-        std::list<buildportal_t> half_clipped =
-            ClipNodePortalsToTree_r(nodedata->children[0], type, make_list(std::move(*nodeportal)), stats);
-
-        result_portals_onnode = ClipNodePortalsToTree_r(nodedata->children[1], type, std::move(half_clipped), stats);
+    std::vector<buildportal_t> result;
+    result.reserve(total);
+    for (auto &v : ets_out) {
+        for (auto &p : v) {
+            result.push_back(std::move(p));
+        }
     }
-
-    // all done, merge together the lists and return
-    std::list<buildportal_t> merged_result = std::move(result_portals_front);
-    merged_result.splice(merged_result.end(), result_portals_back);
-    merged_result.splice(merged_result.end(), result_portals_onnode);
-    return merged_result;
+    return result;
 }
 
 /*
@@ -524,7 +650,7 @@ std::list<buildportal_t> MakeTreePortals_r(node_t *node, portaltype_t type, std:
 MakeTreePortals
 ==================
 */
-void MakeTreePortals(tree_t &tree)
+void MakeTreePortals(tree_t &tree, bool calc_bounds)
 {
     logging::funcheader();
 
@@ -536,25 +662,48 @@ void MakeTreePortals(tree_t &tree)
         logging::percent_clock clock(tree.nodes.size());
 
         portalstats_t stats{};
+        direct_portal_ets_t ets_portals;
 
-        auto buildportals =
-            MakeTreePortals_r(tree.headnode, portaltype_t::TREE, std::move(headnodeportals), stats, clock);
+        // Emit directly into thread-local std::deque<portal_t> slabs and link into nodes atomically:
+        // eliminates the intermediate 8M buildportal_t buffer, single-threaded resize, and second copy pass.
+        auto sink_fn = [&]() {
+            auto &dq = ets_portals.local();
+            return [&dq](buildportal_t bp) {
+                portal_t &np = dq.emplace_back();
+                np.plane = bp.plane;
+                np.onnode = bp.onnode;
+                np.winding = std::move(bp.winding);
+                np.nodes = bp.nodes;
+                np.sides = {nullptr, nullptr};
+                np.sidefound = false;
+                AddPortalToNodeAtomic(bp.nodes[0], &np, 0);
+                AddPortalToNodeAtomic(bp.nodes[1], &np, 1);
+            };
+        };
 
-        MakePortalsFromBuildportals(tree, buildportals);
+        MakeTreePortals_impl(tree.headnode, portaltype_t::TREE, std::move(headnodeportals), stats, clock, sink_fn, 0);
+
+        for (auto &dq : ets_portals) {
+            if (!dq.empty()) {
+                tree.portal_chunks.push_back(std::move(dq));
+            }
+        }
     }
 
-    logging::header("CalcTreeBounds");
+    if (calc_bounds) {
+        logging::header("CalcTreeBounds");
 
-    logging::percent_clock clock;
-    CalcTreeBounds_r(tree.headnode, clock);
-    clock.print();
+        logging::percent_clock clock;
+        CalcTreeBounds_r(tree.headnode, clock);
+        clock.print();
+    }
 
     struct tree_portal_stats_t : logging::stat_tracker_t
     {
         stat &portals = register_stat("tree portals");
     } stats;
 
-    stats.portals.count = tree.portals.size();
+    stats.portals.count = tree.num_portals();
     tree.portaltype = portaltype_t::TREE;
 }
 

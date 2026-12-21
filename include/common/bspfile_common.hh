@@ -438,6 +438,7 @@ private:
 
 public:
     void count_contents_in_stats(contentflags_t contents);
+    void add_counts(const std::unordered_map<contents_t, size_t> &local_counts, size_t local_total);
     void print_content_stats(const char *what) const;
 };
 

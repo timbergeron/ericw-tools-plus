@@ -433,6 +433,8 @@ struct node_t
     node_t *parent;
     // this is also a bounding volume like `bounds`
     bspbrush_t::ptr volume; // one for each leaf/node
+    bool volume_is_axial_box = false;
+    std::array<size_t, 6> volume_box_planes{};
     std::variant<nodedata_t, leafdata_t> data;
 
     // data for portals and detail separator nodes

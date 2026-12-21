@@ -75,10 +75,10 @@ enum class portaltype_t
     TREE,
     VIS
 };
-std::list<buildportal_t> MakeTreePortals_r(node_t *node, portaltype_t type, std::list<buildportal_t> boundary_portals,
-    portalstats_t &stats, logging::percent_clock &clock);
-void MakeTreePortals(tree_t &tree);
-std::list<buildportal_t> MakeHeadnodePortals(tree_t &tree);
-void MakePortalsFromBuildportals(tree_t &tree, std::list<buildportal_t> &buildportals);
+std::vector<buildportal_t> MakeTreePortals_r(node_t *node, portaltype_t type,
+    std::vector<buildportal_t> boundary_portals, portalstats_t &stats, logging::percent_clock &clock);
+void MakeTreePortals(tree_t &tree, bool calc_bounds = true);
+std::vector<buildportal_t> MakeHeadnodePortals(tree_t &tree);
+void MakePortalsFromBuildportals(tree_t &tree, std::vector<buildportal_t> &buildportals);
 void EmitAreaPortals(tree_t &tree);
 void MarkVisibleSides(tree_t &tree, bspbrush_t::container &brushes);

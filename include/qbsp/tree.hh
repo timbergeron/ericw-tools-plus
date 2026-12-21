@@ -26,6 +26,7 @@
 #include <qbsp/portals.hh>
 #include <common/qvec.hh>
 
+#include <deque>
 #include <memory>
 #include <vector>
 
@@ -43,7 +44,17 @@ struct tree_t
     aabb3d bounds;
 
     // here for ownership/memory management - not intended to be iterated directly
-    std::vector<std::unique_ptr<portal_t>> portals;
+    std::deque<portal_t> portals;
+    std::vector<std::deque<portal_t>> portal_chunks;
+
+    size_t num_portals() const
+    {
+        size_t n = portals.size();
+        for (const auto &c : portal_chunks) {
+            n += c.size();
+        }
+        return n;
+    }
 
     // which kind of portals (cluster portals or leaf portals) are currently built?
     portaltype_t portaltype = portaltype_t::NONE;
@@ -64,6 +75,8 @@ struct tree_t
 
     // reset the tree without clearing allocated vector space
     void clear();
+
+    ~tree_t();
 };
 
 void PruneNodes(node_t *node);

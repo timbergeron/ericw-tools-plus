@@ -35,6 +35,8 @@
 #include <list>
 #include <unordered_set>
 #include <utility>
+#include <atomic>
+#include <tbb/parallel_for.h>
 
 static bool LeafSealsMap(const node_t *node)
 {
@@ -114,6 +116,23 @@ static void ClearOccupied_r(node_t *node)
     leafdata->occupant = nullptr;
 }
 
+static void ClearOccupied(tree_t &tree)
+{
+    if (tree.nodes.size() >= 4096) {
+        tbb::parallel_for(tree.nodes.range(), [](const tbb::concurrent_vector<node_t>::range_type &r) {
+            for (auto &n : r) {
+                if (auto *leafdata = n.get_leafdata()) {
+                    leafdata->outside_distance = -1;
+                    leafdata->occupied = 0;
+                    leafdata->occupant = nullptr;
+                }
+            }
+        });
+    } else {
+        ClearOccupied_r(tree.headnode);
+    }
+}
+
 static bool OutsideFill_Passable(const portal_t *p)
 {
     if (!p->onnode) {
@@ -146,9 +165,9 @@ preconditions:
 */
 static void FloodFillLeafsFromVoid(tree_t &tree)
 {
-    // breadth-first search
-    std::list<std::pair<node_t *, int>> queue;
-    std::unordered_set<node_t *> visited_nodes;
+    // breadth-first search using flat vector queue and in-place outside_distance visited mark
+    std::vector<node_t *> queue;
+    queue.reserve(1024);
 
     // push a node onto the queue which is in the void, but has a portal to outside_node
     // NOTE: remember, the headnode has no relationship to the outside of the map.
@@ -160,27 +179,17 @@ static void FloodFillLeafsFromVoid(tree_t &tree)
 
         // this must be true because the map is made from closed brushes, beyond which is void
         Q_assert(!LeafSealsMap(fillnode));
-        queue.emplace_back(fillnode, 0);
+        auto *leafdata = fillnode->get_leafdata();
+        Q_assert(leafdata);
+        leafdata->outside_distance = 0;
+        queue.push_back(fillnode);
     }
 
-    while (!queue.empty()) {
-        const auto front = queue.front();
-        queue.pop_front();
+    for (size_t head = 0; head < queue.size(); ++head) {
+        node_t *node = queue[head];
+        const int next_dist = node->get_leafdata()->outside_distance + 1;
 
-        auto [node, outside_distance] = front;
-
-        if (visited_nodes.find(node) != visited_nodes.end()) {
-            // have already visited this node
-            continue;
-        }
-
-        // visit node
-        visited_nodes.insert(node);
-        auto *leafdata = node->get_leafdata();
-        Q_assert(leafdata);
-        leafdata->outside_distance = outside_distance;
-
-        // push neighbouring nodes onto the back of the queue
+        // push unvisited neighbouring nodes onto the back of the queue
         int side;
         for (portal_t *portal = node->portals; portal; portal = portal->next[!side]) {
             side = (portal->nodes[0] == node);
@@ -189,7 +198,12 @@ static void FloodFillLeafsFromVoid(tree_t &tree)
                 continue;
 
             node_t *neighbour = portal->nodes[side];
-            queue.emplace_back(neighbour, outside_distance + 1);
+            auto *nleaf = neighbour->get_leafdata();
+            Q_assert(nleaf);
+            if (nleaf->outside_distance == -1) {
+                nleaf->outside_distance = next_dist;
+                queue.push_back(neighbour);
+            }
         }
     }
 }
@@ -342,8 +356,9 @@ MarkOccupiedLeafs
 sets node->occupant
 ==================
 */
-static void MarkOccupiedLeafs(node_t *headnode, hull_index_t hullnum)
+static std::vector<node_t *> MarkOccupiedLeafs(node_t *headnode, hull_index_t hullnum)
 {
+    std::vector<node_t *> occupied_leafs;
     for (int i = 1; i < map.entities.size(); i++) {
         mapentity_t &entity = map.entities.at(i);
 
@@ -371,7 +386,9 @@ static void MarkOccupiedLeafs(node_t *headnode, hull_index_t hullnum)
         }
 
         leafdata->occupant = &entity;
+        occupied_leafs.push_back(leaf);
     }
+    return occupied_leafs;
 }
 
 static void FindOccupiedLeafs_R(node_t *node, std::vector<node_t *> &result)
@@ -426,6 +443,48 @@ MarkVisibleBrushSides
 Set f->touchesOccupiedLeaf=true on faces that are touching occupied leafs
 ==================
 */
+static inline void MarkVisibleBrushSidesForLeaf(node_t *node)
+{
+    if (LeafSealsForDetailFill(node)) {
+        return;
+    }
+
+    int side;
+    for (portal_t *portal = node->portals; portal; portal = portal->next[!side]) {
+        side = (portal->nodes[0] == node);
+
+        node_t *neighbour_leaf = portal->nodes[side];
+
+        if (neighbour_leaf->is_leaf()) {
+            const size_t portal_pos_plane =
+                portal->onnode ? (portal->onnode->get_nodedata()->planenum & ~1) : SIZE_MAX;
+            for (auto *brush : neighbour_leaf->get_leafdata()->original_brushes) {
+                for (auto &bside : brush->sides) {
+                    if (!bside.source)
+                        continue;
+#if defined(__GNUC__) || defined(__clang__)
+                    if (__atomic_load_n(&bside.source->visible, __ATOMIC_RELAXED))
+                        continue;
+#else
+                    if (bside.source->visible)
+                        continue;
+#endif
+                    if ((portal_pos_plane != SIZE_MAX && (bside.planenum & ~1) == portal_pos_plane) ||
+                        qv::epsilonEqual(bside.get_positive_plane(), portal->plane)) {
+#if defined(__GNUC__) || defined(__clang__)
+                        __atomic_store_n(&bside.source->visible, true, __ATOMIC_RELAXED);
+#else
+                        bside.source->visible = true;
+#endif
+                    }
+                }
+            }
+        } else {
+            Q_assert(false);
+        }
+    }
+}
+
 static void MarkVisibleBrushSides_R(node_t *node)
 {
     // descent to leafs
@@ -435,37 +494,21 @@ static void MarkVisibleBrushSides_R(node_t *node)
         return;
     }
 
-    if (LeafSealsForDetailFill(node)) {
-        // this leaf is opaque
-        return;
-    }
+    MarkVisibleBrushSidesForLeaf(node);
+}
 
-    // we also want to mark brush sides in the neighbouring leafs
-    // as visible
-
-    int side;
-    for (portal_t *portal = node->portals; portal; portal = portal->next[!side]) {
-        side = (portal->nodes[0] == node);
-
-        node_t *neighbour_leaf = portal->nodes[side];
-
-        if (neighbour_leaf->is_leaf()) {
-            // optimized case: just mark the brush sides in the neighbouring
-            // leaf that are coplanar
-            for (auto *brush : neighbour_leaf->get_leafdata()->original_brushes) {
-                for (auto &side : brush->sides) {
-                    // fixme-brushbsp: should this be get_plane() ?
-                    // fixme-brushbsp: planenum
-                    if (side.source && qv::epsilonEqual(side.get_positive_plane(), portal->plane)) {
-                        // we've found a brush side in an original brush in the neighbouring
-                        // leaf, on a portal to this (non-opaque) leaf, so mark it as visible.
-                        side.source->visible = true;
-                    }
+static void MarkVisibleBrushSides(tree_t &tree)
+{
+    if (tree.nodes.size() >= 4096) {
+        tbb::parallel_for(tree.nodes.range(), [](const tbb::concurrent_vector<node_t>::range_type &r) {
+            for (auto &n : r) {
+                if (n.is_leaf()) {
+                    MarkVisibleBrushSidesForLeaf(&n);
                 }
             }
-        } else {
-            Q_assert(false);
-        }
+        });
+    } else {
+        MarkVisibleBrushSides_R(tree.headnode);
     }
 }
 
@@ -505,6 +548,40 @@ static void OutLeafsToSolid_R(node_t *node, settings::filltype_t filltype, outle
     // Finally, we can fill it in as void.
     leafdata->contents = contentflags_t::make(EWT_VISCONTENTS_SOLID);
     stats.outleafs++;
+}
+
+static void OutLeafsToSolid(tree_t &tree, settings::filltype_t filltype, outleafs_stats_t &stats)
+{
+    if (tree.nodes.size() >= 4096) {
+        std::atomic<size_t> count{0};
+        tbb::parallel_for(tree.nodes.range(), [&](const tbb::concurrent_vector<node_t>::range_type &r) {
+            size_t local = 0;
+            for (auto &n : r) {
+                auto *leafdata = n.get_leafdata();
+                if (!leafdata) {
+                    continue;
+                }
+                if (filltype == settings::filltype_t::INSIDE) {
+                    if (leafdata->occupied > 0)
+                        continue;
+                } else {
+                    if (leafdata->outside_distance == -1)
+                        continue;
+                }
+                if (leafdata->contents.seals_map()) {
+                    continue;
+                }
+                leafdata->contents = contentflags_t::make(EWT_VISCONTENTS_SOLID);
+                local++;
+            }
+            if (local) {
+                count.fetch_add(local, std::memory_order_relaxed);
+            }
+        });
+        stats.outleafs.count += count.load(std::memory_order_relaxed);
+    } else {
+        OutLeafsToSolid_R(tree.headnode, filltype, stats);
+    }
 }
 
 struct detail_filled_leafs_stats_t : logging::stat_tracker_t
@@ -563,32 +640,33 @@ sets node->occupied to 1 or more to indicate the number of steps to a directly o
 static void BFSFloodFillFromOccupiedLeafs(
     const std::vector<node_t *> &occupied_leafs, const portal_passable_t &predicate)
 {
-    std::list<std::pair<node_t *, int>> queue;
+    std::vector<node_t *> queue;
+    queue.reserve(occupied_leafs.size() * 4 + 256);
     for (node_t *leaf : occupied_leafs) {
-        queue.push_back(std::make_pair(leaf, 1));
+        auto *ld = leaf->get_leafdata();
+        if (ld->occupied == 0) {
+            ld->occupied = 1;
+            queue.push_back(leaf);
+        }
     }
 
-    while (!queue.empty()) {
-        auto pair = queue.front();
-        queue.pop_front();
+    for (size_t head = 0; head < queue.size(); ++head) {
+        node_t *node = queue[head];
+        const int next_dist = node->get_leafdata()->occupied + 1;
 
-        node_t *node = pair.first;
-        const int dist = pair.second;
+        // push unvisited neighbouring nodes onto the back of the queue
+        int side;
+        for (portal_t *portal = node->portals; portal; portal = portal->next[!side]) {
+            side = (portal->nodes[0] == node);
 
-        if (node->get_leafdata()->occupied == 0) {
-            // we haven't visited this node yet
-            node->get_leafdata()->occupied = dist;
+            if (!predicate(portal))
+                continue;
 
-            // push neighbouring nodes onto the back of the queue
-            int side;
-            for (portal_t *portal = node->portals; portal; portal = portal->next[!side]) {
-                side = (portal->nodes[0] == node);
-
-                if (!predicate(portal))
-                    continue;
-
-                node_t *neighbour = portal->nodes[side];
-                queue.push_back(std::make_pair(neighbour, dist + 1));
+            node_t *neighbour = portal->nodes[side];
+            auto *nld = neighbour->get_leafdata();
+            if (nld->occupied == 0) {
+                nld->occupied = next_dist;
+                queue.push_back(neighbour);
             }
         }
     }
@@ -685,11 +763,10 @@ bool FillOutside(tree_t &tree, hull_index_t hullnum, bspbrush_t::container &brus
     logging::percent_clock clock;
 
     /* Clear the outside filling state on all nodes */
-    ClearOccupied_r(node);
+    ClearOccupied(tree);
 
-    // Sets leaf->occupant
-    MarkOccupiedLeafs(node, hullnum);
-    const std::vector<node_t *> occupied_leafs = FindOccupiedLeafs(node);
+    // Sets leaf->occupant and collects occupied leaves directly
+    const std::vector<node_t *> occupied_leafs = MarkOccupiedLeafs(node, hullnum);
 
     for (auto *occupied_leaf : occupied_leafs) {
         Q_assert(occupied_leaf->get_leafdata()->outside_distance == -1);
@@ -786,13 +863,13 @@ bool FillOutside(tree_t &tree, hull_index_t hullnum, bspbrush_t::container &brus
 
     // change the leaf contents
     outleafs_stats_t stats;
-    OutLeafsToSolid_R(node, filltype, stats);
+    OutLeafsToSolid(tree, filltype, stats);
 
     // See missing_face_simple.map for a test case with a brush that straddles between void and non-void
 
     MarkBrushSidesInvisible(brushes);
 
-    MarkVisibleBrushSides_R(node);
+    MarkVisibleBrushSides(tree);
 
 #if 0
     // FIXME: move somewhere else
@@ -812,11 +889,11 @@ void FillBrushEntity(tree_t &tree, hull_index_t hullnum, bspbrush_t::container &
     logging::funcheader();
 
     // Clear the outside filling state on all nodes
-    ClearOccupied_r(tree.headnode);
+    ClearOccupied(tree);
 
     MarkBrushSidesInvisible(brushes);
 
-    MarkVisibleBrushSides_R(tree.headnode);
+    MarkVisibleBrushSides(tree);
 }
 
 /**
@@ -835,11 +912,10 @@ void FillDetail(tree_t &tree, hull_index_t hullnum, bspbrush_t::container &brush
     }
 
     // Clear the outside filling state on all leafs
-    ClearOccupied_r(tree.headnode);
+    ClearOccupied(tree);
 
     // Sets leaf->occupant
-    MarkOccupiedLeafs(tree.headnode, hullnum);
-    const std::vector<node_t *> occupied_leafs = FindOccupiedLeafs(tree.headnode);
+    const std::vector<node_t *> occupied_leafs = MarkOccupiedLeafs(tree.headnode, hullnum);
 
     if (occupied_leafs.empty()) {
         logging::print("WARNING: No entities in empty space -- no filling performed (hull {})\n", hullnum.value_or(0));
@@ -856,5 +932,5 @@ void FillDetail(tree_t &tree, hull_index_t hullnum, bspbrush_t::container &brush
 
     MarkBrushSidesInvisible(brushes);
 
-    MarkVisibleBrushSides_R(tree.headnode);
+    MarkVisibleBrushSides(tree);
 }

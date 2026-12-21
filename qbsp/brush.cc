@@ -921,26 +921,41 @@ void Brush_LoadEntity(mapentity_t &entity, hull_index_t hullnum, bspbrush_t::con
 
 bool bspbrush_t::update_bounds(bool warn_on_failures)
 {
-    this->bounds = {};
+    double minx = VECT_MAX, miny = VECT_MAX, minz = VECT_MAX;
+    double maxx = -VECT_MAX, maxy = -VECT_MAX, maxz = -VECT_MAX;
 
     for (const auto &face : sides) {
-        if (face.w) {
-            this->bounds.unionWith_in_place(face.w.bounds());
+        const size_t n = face.w.size();
+        for (size_t k = 0; k < n; ++k) {
+            const qvec3d &p = face.w[k];
+            if (p[0] < minx)
+                minx = p[0];
+            if (p[0] > maxx)
+                maxx = p[0];
+            if (p[1] < miny)
+                miny = p[1];
+            if (p[1] > maxy)
+                maxy = p[1];
+            if (p[2] < minz)
+                minz = p[2];
+            if (p[2] > maxz)
+                maxz = p[2];
         }
     }
 
+    this->bounds = aabb3d({minx, miny, minz}, {maxx, maxy, maxz});
+
+    const double we = qbsp_options.worldextent.value();
     for (size_t i = 0; i < 3; i++) {
         // todo: map_source_location in bspbrush_t
-        if (this->bounds.mins()[i] <= -qbsp_options.worldextent.value() ||
-            this->bounds.maxs()[i] >= qbsp_options.worldextent.value()) {
+        if (this->bounds.mins()[i] <= -we || this->bounds.maxs()[i] >= we) {
             if (warn_on_failures) {
                 logging::print(
                     "WARNING: {}: brush bounds out of range\n", mapbrush ? mapbrush->line : parser_source_location());
             }
             return false;
         }
-        if (this->bounds.mins()[i] >= qbsp_options.worldextent.value() ||
-            this->bounds.maxs()[i] <= -qbsp_options.worldextent.value()) {
+        if (this->bounds.mins()[i] >= we || this->bounds.maxs()[i] <= -we) {
             if (warn_on_failures) {
                 logging::print(
                     "WARNING: {}: no visible sides on brush\n", mapbrush ? mapbrush->line : parser_source_location());
@@ -948,9 +963,6 @@ bool bspbrush_t::update_bounds(bool warn_on_failures)
             return false;
         }
     }
-
-    this->sphere_origin = (bounds.mins() + bounds.maxs()) / 2.0;
-    this->sphere_radius = qv::length((bounds.maxs() - bounds.mins()) / 2.0);
 
     return true;
 }

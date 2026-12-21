@@ -361,7 +361,19 @@ void percent_clock::increase()
     }
 #endif
 
-    percent(count++, max, displayElapsed);
+    const uint64_t c = count.fetch_add(1, std::memory_order_relaxed);
+    if (max == indeterminate) {
+        if ((c & 0xFFFu) != 0) {
+            return;
+        }
+    } else if (max > 1000 && c != 0 && c + 1 < max) {
+        const uint64_t step = max / 200;
+        if (step > 1 && (c % step) != 0) {
+            return;
+        }
+    }
+
+    percent(c, max, displayElapsed);
 }
 
 void percent_clock::operator()()

@@ -43,6 +43,9 @@
 #include <common/mapfile.hh>
 
 #include <fmt/chrono.h>
+#include <unordered_map>
+#include "tbb/task_group.h"
+#include "tbb/enumerable_thread_specific.h"
 
 namespace settings
 {
@@ -906,58 +909,71 @@ static bool IsTrigger(const mapentity_t &entity)
     return trigger_pos == (tex.size() - strlen("trigger"));
 }
 
-static void CountLeafs_r(node_t *node, content_stats_t &stats)
+struct leaf_count_local_t
+{
+    int max_height = 0;
+    uint64_t sum_height = 0;
+    size_t num_leaves = 0;
+    std::unordered_map<contents_t, size_t> leaf_contents;
+};
+
+using leaf_count_ets_t = tbb::enumerable_thread_specific<leaf_count_local_t>;
+
+static void CountLeafs_parallel_r(node_t *node, int height, int depth, leaf_count_ets_t &ets)
 {
     if (auto *leafdata = node->get_leafdata()) {
-        stats.count_contents_in_stats(leafdata->contents);
+        auto &loc = ets.local();
+        loc.leaf_contents[leafdata->contents.flags]++;
+        loc.num_leaves++;
+        loc.sum_height += static_cast<uint64_t>(height);
+        if (height > loc.max_height) {
+            loc.max_height = height;
+        }
         return;
     }
 
     auto *nodedata = node->get_nodedata();
-    CountLeafs_r(nodedata->children[0], stats);
-    CountLeafs_r(nodedata->children[1], stats);
-}
-
-static int NodeHeight(node_t *node)
-{
-    if (node->parent) {
-        return 1 + NodeHeight(node->parent);
+    if (depth < 9) {
+        tbb::task_group g;
+        g.run([&]() { CountLeafs_parallel_r(nodedata->children[0], height + 1, depth + 1, ets); });
+        g.run([&]() { CountLeafs_parallel_r(nodedata->children[1], height + 1, depth + 1, ets); });
+        g.wait();
+    } else {
+        CountLeafs_parallel_r(nodedata->children[0], height + 1, depth + 1, ets);
+        CountLeafs_parallel_r(nodedata->children[1], height + 1, depth + 1, ets);
     }
-    return 1;
-}
-
-static void CountLeafHeights_r(node_t *node, std::vector<int> &heights)
-{
-    if (node->is_leaf()) {
-        heights.push_back(NodeHeight(node));
-        return;
-    }
-    auto *nodedata = node->get_nodedata();
-    CountLeafHeights_r(nodedata->children[0], heights);
-    CountLeafHeights_r(nodedata->children[1], heights);
 }
 
 void CountLeafs(node_t *headnode)
 {
+    if (!(logging::mask & logging::flag::STAT)) {
+        return;
+    }
+
     logging::funcheader();
 
+    leaf_count_ets_t ets;
+    CountLeafs_parallel_r(headnode, 1, 0, ets);
+
     auto stats = content_stats_t();
-    CountLeafs_r(headnode, stats);
+    int max_height = 0;
+    uint64_t sum_height = 0;
+    size_t num_leaves = 0;
+    for (const auto &loc : ets) {
+        if (loc.max_height > max_height) {
+            max_height = loc.max_height;
+        }
+        sum_height += loc.sum_height;
+        num_leaves += loc.num_leaves;
+        stats.add_counts(loc.leaf_contents, loc.num_leaves);
+    }
     stats.print_content_stats("leafs");
 
     // count the heights of the tree at each leaf
     logging::stat_tracker_t stat_print;
-
-    std::vector<int> leaf_heights;
-    CountLeafHeights_r(headnode, leaf_heights);
-
-    const int max_height = *std::max_element(leaf_heights.begin(), leaf_heights.end());
     stat_print.register_stat("max tree height").count += max_height;
 
-    double avg_height = 0;
-    for (int height : leaf_heights) {
-        avg_height += (height / static_cast<double>(leaf_heights.size()));
-    }
+    const double avg_height = num_leaves ? (static_cast<double>(sum_height) / static_cast<double>(num_leaves)) : 0.0;
     stat_print.register_stat("avg tree height").count += static_cast<int>(avg_height);
 }
 
@@ -1133,7 +1149,8 @@ static void ProcessEntity(mapentity_t &entity, hull_index_t hullnum)
         BrushBSP(tree, entity, brushes, tree_split_t::FAST);
         if (map.is_world_entity(entity) && !qbsp_options.nofill.value()) {
             // assume non-world bmodels are simple
-            MakeTreePortals(tree);
+            // Hull 1/2 clipnode generation never reads node->bounds after BrushBSP
+            MakeTreePortals(tree, false);
             if (FillOutside(tree, hullnum, brushes)) {
                 if (qbsp_options.filldetail.value())
                     FillDetail(tree, hullnum, brushes);
@@ -1143,7 +1160,7 @@ static void ProcessEntity(mapentity_t &entity, hull_index_t hullnum)
                 BrushBSP(tree, entity, brushes, tree_split_t::PRECISE);
 
                 // fill again so PruneNodes works
-                MakeTreePortals(tree);
+                MakeTreePortals(tree, false);
                 FillOutside(tree, hullnum, brushes);
                 if (qbsp_options.filldetail.value())
                     FillDetail(tree, hullnum, brushes);

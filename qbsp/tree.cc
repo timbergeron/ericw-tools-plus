@@ -25,6 +25,8 @@
 #include <qbsp/brush.hh>
 #include <qbsp/portals.hh>
 #include <tbb/task_group.h>
+#include <tbb/parallel_for.h>
+#include <tbb/blocked_range.h>
 
 #include <atomic>
 
@@ -32,7 +34,7 @@
 
 portal_t *tree_t::create_portal()
 {
-    return portals.emplace_back(std::make_unique<portal_t>()).get();
+    return &portals.emplace_back();
 }
 
 node_t *tree_t::create_node()
@@ -42,13 +44,52 @@ node_t *tree_t::create_node()
     return &(*it);
 }
 
+tree_t::~tree_t()
+{
+    if (portals.size() >= 4096 || !portal_chunks.empty() || nodes.size() >= 4096) {
+        clear();
+    }
+}
+
 void tree_t::clear()
 {
     headnode = nullptr;
     outside_node = {};
     bounds = {};
 
-    FreeTreePortals(*this);
+    // Skip ClearNodePortals_r since all nodes are about to be destroyed;
+    // release per-portal and per-node heap allocations in parallel before clearing containers.
+    if (!portal_chunks.empty()) {
+        tbb::parallel_for(static_cast<size_t>(0), portal_chunks.size(), [&](size_t c) {
+            portal_chunks[c].clear();
+        });
+        portal_chunks.clear();
+    }
+    if (portals.size() >= 4096) {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, portals.size(), 4096),
+            [&](const tbb::blocked_range<size_t> &r) {
+                for (size_t i = r.begin(); i < r.end(); ++i) {
+                    portals[i].winding = {};
+                }
+            });
+    }
+    portals.clear();
+    portaltype = portaltype_t::NONE;
+
+    if (nodes.size() >= 4096) {
+        tbb::parallel_for(nodes.range(), [](const tbb::concurrent_vector<node_t>::range_type &r) {
+            for (auto &n : r) {
+                n.volume.reset();
+                if (auto *ld = n.get_leafdata()) {
+                    std::vector<bspbrush_t *>{}.swap(ld->original_brushes);
+                    bspbrush_t::container{}.swap(ld->bsp_brushes);
+                    std::vector<face_t *>{}.swap(ld->markfaces);
+                } else if (auto *nd = n.get_nodedata()) {
+                    nd->facelist.clear();
+                }
+            }
+        });
+    }
     nodes.clear();
 }
 
@@ -73,11 +114,32 @@ static void ClearNodePortals_r(node_t *node)
 void FreeTreePortals(tree_t &tree)
 {
     if (tree.headnode) {
-        ClearNodePortals_r(tree.headnode);
+        if (tree.nodes.size() >= 4096) {
+            tbb::parallel_for(tree.nodes.range(), [](const tbb::concurrent_vector<node_t>::range_type &r) {
+                for (auto &n : r) {
+                    n.portals = nullptr;
+                }
+            });
+        } else {
+            ClearNodePortals_r(tree.headnode);
+        }
         tree.outside_node.portals = nullptr;
     }
 
-    tbb::parallel_for_each(tree.portals, [](std::unique_ptr<portal_t> &portal) { portal.reset(); });
+    if (!tree.portal_chunks.empty()) {
+        tbb::parallel_for(static_cast<size_t>(0), tree.portal_chunks.size(), [&](size_t c) {
+            tree.portal_chunks[c].clear();
+        });
+        tree.portal_chunks.clear();
+    }
+    if (tree.portals.size() >= 4096) {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, tree.portals.size(), 4096),
+            [&](const tbb::blocked_range<size_t> &r) {
+                for (size_t i = r.begin(); i < r.end(); ++i) {
+                    tree.portals[i].winding = {};
+                }
+            });
+    }
 
     tree.portals.clear();
     tree.portaltype = portaltype_t::NONE;
@@ -120,7 +182,7 @@ static bool IsAnySolidLeaf(const node_t *node)
     return leafdata && leafdata->contents.is_any_solid();
 }
 
-static void PruneNodes_R(node_t *node, prune_stats_t &stats)
+static void PruneNodes_R(node_t *node, prune_stats_t &stats, int depth = 0)
 {
     if (auto *leafdata = node->get_leafdata()) {
         // remap any contents
@@ -132,10 +194,15 @@ static void PruneNodes_R(node_t *node, prune_stats_t &stats)
 
     auto *nodedata = node->get_nodedata();
 
-    tbb::task_group g;
-    g.run([&]() { PruneNodes_R(nodedata->children[0], stats); });
-    g.run([&]() { PruneNodes_R(nodedata->children[1], stats); });
-    g.wait();
+    if (depth < 9) {
+        tbb::task_group g;
+        g.run([&]() { PruneNodes_R(nodedata->children[0], stats, depth + 1); });
+        g.run([&]() { PruneNodes_R(nodedata->children[1], stats, depth + 1); });
+        g.wait();
+    } else {
+        PruneNodes_R(nodedata->children[0], stats, depth + 1);
+        PruneNodes_R(nodedata->children[1], stats, depth + 1);
+    }
 
     // fixme-brushbsp: is it correct to strip off detail flags here?
     if (IsAnySolidLeaf(nodedata->children[0]) && IsAnySolidLeaf(nodedata->children[1])) {

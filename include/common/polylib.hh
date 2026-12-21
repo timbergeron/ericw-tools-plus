@@ -186,6 +186,9 @@ public:
     inline void reserve(size_t size) { }
 
     inline void clear() { count = 0; }
+
+    inline vec3_type *fast_data() { return count <= N ? array.data() : nullptr; }
+    inline const vec3_type *fast_data() const { return count <= N ? array.data() : nullptr; }
 };
 
 // Heap storage; uses a vector.
@@ -279,6 +282,9 @@ public:
     inline void reserve(size_t size) { values.reserve(size); }
 
     inline void clear() { values.clear(); }
+
+    inline vec3_type *fast_data() { return values.data(); }
+    inline const vec3_type *fast_data() const { return values.data(); }
 };
 
 // Hybrid storage; uses stack allocation for the first N
@@ -578,6 +584,9 @@ public:
     inline void reserve(size_t size) { }
 
     inline void clear() { count = 0; }
+
+    inline vec3_type *fast_data() { return count <= N ? array.data() : nullptr; }
+    inline const vec3_type *fast_data() const { return count <= N ? array.data() : nullptr; }
 };
 
 // Winding type, with storage template. Doesn't inherit the storage,
@@ -950,8 +959,73 @@ public:
     twosided<std::optional<winding_base_t<TStor>>> clip(
         const qplane3d &plane, float_type on_epsilon = DEFAULT_ON_EPSILON, bool keepon = false) const
     {
-        float_type *dists = (float_type *)alloca(sizeof(float_type) * (size() + 1));
-        planeside_t *sides = (planeside_t *)alloca(sizeof(planeside_t) * (size() + 1));
+        const size_t n = size();
+        if (n <= 32) {
+            float_type dists[33];
+            planeside_t sides[33];
+            std::array<size_t, SIDE_TOTAL> counts{};
+            const vec3_type *pts = storage.fast_data();
+
+            for (size_t i = 0; i < n; i++) {
+                const float_type dot = plane.distance_to(pts ? pts[i] : at(i));
+                dists[i] = dot;
+                planeside_t side = (dot > on_epsilon) ? SIDE_FRONT : ((dot < -on_epsilon) ? SIDE_BACK : SIDE_ON);
+                counts[side]++;
+                sides[i] = side;
+            }
+            if (n > 0) {
+                sides[n] = sides[0];
+                dists[n] = dists[0];
+            }
+
+            if (keepon && !counts[SIDE_FRONT] && !counts[SIDE_BACK])
+                return {this->clone<TStor>(), std::nullopt};
+            if (!counts[SIDE_FRONT])
+                return {std::nullopt, this->clone<TStor>()};
+            if (!counts[SIDE_BACK])
+                return {this->clone<TStor>(), std::nullopt};
+
+            twosided<winding_base_t<TStor>> results{};
+            results[SIDE_FRONT].reserve(n + 4);
+            results[SIDE_BACK].reserve(n + 4);
+
+            for (size_t i = 0; i < n; i++) {
+                const vec3_type &p1 = pts ? pts[i] : at(i);
+                if (sides[i] == SIDE_ON) {
+                    results[SIDE_FRONT].push_back(p1);
+                    results[SIDE_BACK].push_back(p1);
+                    continue;
+                } else if (sides[i] == SIDE_FRONT) {
+                    results[SIDE_FRONT].push_back(p1);
+                } else {
+                    results[SIDE_BACK].push_back(p1);
+                }
+
+                if (sides[i + 1] == SIDE_ON || sides[i + 1] == sides[i])
+                    continue;
+
+                const size_t next_i = (i + 1 == n) ? 0 : (i + 1);
+                const vec3_type &p2 = pts ? pts[next_i] : at(next_i);
+                const float_type dot = dists[i] / (dists[i] - dists[i + 1]);
+                vec3_type mid;
+                for (size_t j = 0; j < 3; j++) {
+                    if (plane.normal[j] == 1)
+                        mid[j] = plane.dist;
+                    else if (plane.normal[j] == -1)
+                        mid[j] = -plane.dist;
+                    else
+                        mid[j] = p1[j] + dot * (p2[j] - p1[j]);
+                }
+                results[SIDE_FRONT].push_back(mid);
+                results[SIDE_BACK].push_back(mid);
+            }
+            return {std::move(results[SIDE_FRONT]), std::move(results[SIDE_BACK])};
+        }
+
+        std::vector<float_type> dists_heap(n + 1);
+        std::vector<planeside_t> sides_heap(n + 1);
+        float_type *dists = dists_heap.data();
+        planeside_t *sides = sides_heap.data();
 
         std::array<size_t, SIDE_TOTAL> counts = calc_sides(plane, dists, sides, on_epsilon);
 
@@ -966,10 +1040,10 @@ public:
         twosided<winding_base_t<TStor>> results{};
 
         for (auto &w : results) {
-            w.reserve(size() + 4);
+            w.reserve(n + 4);
         }
 
-        for (size_t i = 0; i < size(); i++) {
+        for (size_t i = 0; i < n; i++) {
             const vec3_type &p1 = at(i);
 
             if (sides[i] == SIDE_ON) {
@@ -986,7 +1060,7 @@ public:
                 continue;
 
             /* generate a split point */
-            const vec3_type &p2 = at((i + 1) % size());
+            const vec3_type &p2 = at((i + 1 == n) ? 0 : (i + 1));
 
             float_type dot = dists[i] / (dists[i] - dists[i + 1]);
             vec3_type mid;
@@ -1005,6 +1079,385 @@ public:
         }
 
         return {std::move(results[SIDE_FRONT]), std::move(results[SIDE_BACK])};
+    }
+
+    /*
+    ==================
+    clip_move
+
+    Moving variant of clip(): avoids cloning/allocating when the winding lies
+    entirely on one side of the plane. Consumes *this when unsplit; leaves *this
+    intact when split.
+    ==================
+    */
+    twosided<std::optional<winding_base_t>> clip_move(
+        const qplane3d &plane, float_type on_epsilon = DEFAULT_ON_EPSILON, bool keepon = false)
+    {
+        const size_t n = size();
+        if (n <= 32) {
+            float_type dists[33];
+            planeside_t sides[33];
+            std::array<size_t, SIDE_TOTAL> counts{};
+            const vec3_type *pts = storage.fast_data();
+
+            for (size_t i = 0; i < n; i++) {
+                const float_type dot = plane.distance_to(pts ? pts[i] : at(i));
+                dists[i] = dot;
+                planeside_t side = (dot > on_epsilon) ? SIDE_FRONT : ((dot < -on_epsilon) ? SIDE_BACK : SIDE_ON);
+                counts[side]++;
+                sides[i] = side;
+            }
+            if (n > 0) {
+                sides[n] = sides[0];
+                dists[n] = dists[0];
+            }
+
+            if (keepon && !counts[SIDE_FRONT] && !counts[SIDE_BACK])
+                return {std::move(*this), std::nullopt};
+            if (!counts[SIDE_FRONT])
+                return {std::nullopt, std::move(*this)};
+            if (!counts[SIDE_BACK])
+                return {std::move(*this), std::nullopt};
+
+            twosided<winding_base_t> results{};
+            results[SIDE_FRONT].reserve(n + 4);
+            results[SIDE_BACK].reserve(n + 4);
+
+            for (size_t i = 0; i < n; i++) {
+                const vec3_type &p1 = pts ? pts[i] : at(i);
+                if (sides[i] == SIDE_ON) {
+                    results[SIDE_FRONT].push_back(p1);
+                    results[SIDE_BACK].push_back(p1);
+                    continue;
+                } else if (sides[i] == SIDE_FRONT) {
+                    results[SIDE_FRONT].push_back(p1);
+                } else {
+                    results[SIDE_BACK].push_back(p1);
+                }
+
+                if (sides[i + 1] == SIDE_ON || sides[i + 1] == sides[i])
+                    continue;
+
+                const size_t next_i = (i + 1 == n) ? 0 : (i + 1);
+                const vec3_type &p2 = pts ? pts[next_i] : at(next_i);
+                const float_type dot = dists[i] / (dists[i] - dists[i + 1]);
+                vec3_type mid;
+                for (size_t j = 0; j < 3; j++) {
+                    if (plane.normal[j] == 1)
+                        mid[j] = plane.dist;
+                    else if (plane.normal[j] == -1)
+                        mid[j] = -plane.dist;
+                    else
+                        mid[j] = p1[j] + dot * (p2[j] - p1[j]);
+                }
+                results[SIDE_FRONT].push_back(mid);
+                results[SIDE_BACK].push_back(mid);
+            }
+            return {std::move(results[SIDE_FRONT]), std::move(results[SIDE_BACK])};
+        }
+
+        std::vector<float_type> dists_heap(n + 1);
+        std::vector<planeside_t> sides_heap(n + 1);
+        float_type *dists = dists_heap.data();
+        planeside_t *sides = sides_heap.data();
+
+        std::array<size_t, SIDE_TOTAL> counts = calc_sides(plane, dists, sides, on_epsilon);
+
+        if (keepon && !counts[SIDE_FRONT] && !counts[SIDE_BACK])
+            return {std::move(*this), std::nullopt};
+
+        if (!counts[SIDE_FRONT])
+            return {std::nullopt, std::move(*this)};
+        else if (!counts[SIDE_BACK])
+            return {std::move(*this), std::nullopt};
+
+        twosided<winding_base_t> results{};
+
+        for (auto &w : results) {
+            w.reserve(n + 4);
+        }
+
+        for (size_t i = 0; i < n; i++) {
+            const vec3_type &p1 = at(i);
+
+            if (sides[i] == SIDE_ON) {
+                results[SIDE_FRONT].push_back(p1);
+                results[SIDE_BACK].push_back(p1);
+                continue;
+            } else if (sides[i] == SIDE_FRONT) {
+                results[SIDE_FRONT].push_back(p1);
+            } else if (sides[i] == SIDE_BACK) {
+                results[SIDE_BACK].push_back(p1);
+            }
+
+            if (sides[i + 1] == SIDE_ON || sides[i + 1] == sides[i])
+                continue;
+
+            const vec3_type &p2 = at((i + 1 == n) ? 0 : (i + 1));
+
+            float_type dot = dists[i] / (dists[i] - dists[i + 1]);
+            vec3_type mid;
+
+            for (size_t j = 0; j < 3; j++) {
+                if (plane.normal[j] == 1)
+                    mid[j] = plane.dist;
+                else if (plane.normal[j] == -1)
+                    mid[j] = -plane.dist;
+                else
+                    mid[j] = p1[j] + dot * (p2[j] - p1[j]);
+            }
+
+            results[SIDE_FRONT].push_back(mid);
+            results[SIDE_BACK].push_back(mid);
+        }
+
+        return {std::move(results[SIDE_FRONT]), std::move(results[SIDE_BACK])};
+    }
+
+    /*
+    ==================
+    clip_front_in_place / clip_back_in_place
+
+    Zero-copy when unsplit, branchless contiguous pointer fast path for n <= 32,
+    no std::optional return-by-value of large hybrid storage.
+    Returns true if winding survives, false if clipped away.
+    ==================
+    */
+    template<typename TPlane>
+    bool clip_front_in_place(
+        const qplane3<TPlane> &plane, float_type on_epsilon = DEFAULT_ON_EPSILON, bool keepon = false)
+    {
+        const size_t n = size();
+        if (n <= 32) {
+            float_type dists[33];
+            planeside_t sides[33];
+            size_t c_front = 0, c_back = 0;
+            vec3_type *pts = storage.fast_data();
+
+            for (size_t i = 0; i < n; i++) {
+                const float_type dot = plane.distance_to(pts ? pts[i] : at(i));
+                dists[i] = dot;
+                if (dot > on_epsilon) {
+                    sides[i] = SIDE_FRONT;
+                    c_front++;
+                } else if (dot < -on_epsilon) {
+                    sides[i] = SIDE_BACK;
+                    c_back++;
+                } else {
+                    sides[i] = SIDE_ON;
+                }
+            }
+
+            if (keepon && !c_front && !c_back)
+                return true;
+            if (!c_front)
+                return false;
+            if (!c_back)
+                return true;
+
+            sides[n] = sides[0];
+            dists[n] = dists[0];
+
+            vec3_type out[36];
+            size_t out_n = 0;
+
+            for (size_t i = 0; i < n; i++) {
+                const vec3_type &p1 = pts ? pts[i] : at(i);
+                if (sides[i] == SIDE_ON) {
+                    out[out_n++] = p1;
+                    continue;
+                } else if (sides[i] == SIDE_FRONT) {
+                    out[out_n++] = p1;
+                }
+                if (sides[i + 1] == SIDE_ON || sides[i + 1] == sides[i])
+                    continue;
+                const size_t next_i = (i + 1 == n) ? 0 : (i + 1);
+                const vec3_type &p2 = pts ? pts[next_i] : at(next_i);
+                const float_type dot = dists[i] / (dists[i] - dists[i + 1]);
+                vec3_type mid;
+                for (size_t j = 0; j < 3; j++) {
+                    if (plane.normal[j] == 1)
+                        mid[j] = plane.dist;
+                    else if (plane.normal[j] == -1)
+                        mid[j] = -plane.dist;
+                    else
+                        mid[j] = p1[j] + dot * (p2[j] - p1[j]);
+                }
+                out[out_n++] = mid;
+            }
+
+            resize(out_n);
+            if (vec3_type *dst = storage.fast_data()) {
+                memcpy(dst, out, out_n * sizeof(vec3_type));
+            } else {
+                for (size_t i = 0; i < out_n; i++) {
+                    (*this)[i] = out[i];
+                }
+            }
+            return true;
+        }
+
+        std::vector<float_type> dists_heap(n + 1);
+        std::vector<planeside_t> sides_heap(n + 1);
+        float_type *dists = dists_heap.data();
+        planeside_t *sides = sides_heap.data();
+        std::array<size_t, SIDE_TOTAL> counts = calc_sides(plane, dists, sides, on_epsilon);
+
+        if (keepon && !counts[SIDE_FRONT] && !counts[SIDE_BACK])
+            return true;
+        if (!counts[SIDE_FRONT])
+            return false;
+        if (!counts[SIDE_BACK])
+            return true;
+
+        std::vector<vec3_type> out;
+        out.reserve(n + 4);
+        for (size_t i = 0; i < n; i++) {
+            const vec3_type &p1 = at(i);
+            if (sides[i] == SIDE_ON) {
+                out.push_back(p1);
+                continue;
+            } else if (sides[i] == SIDE_FRONT) {
+                out.push_back(p1);
+            }
+            if (sides[i + 1] == SIDE_ON || sides[i + 1] == sides[i])
+                continue;
+            const vec3_type &p2 = at((i + 1 == n) ? 0 : (i + 1));
+            const float_type dot = dists[i] / (dists[i] - dists[i + 1]);
+            vec3_type mid;
+            for (size_t j = 0; j < 3; j++) {
+                if (plane.normal[j] == 1)
+                    mid[j] = plane.dist;
+                else if (plane.normal[j] == -1)
+                    mid[j] = -plane.dist;
+                else
+                    mid[j] = p1[j] + dot * (p2[j] - p1[j]);
+            }
+            out.push_back(mid);
+        }
+        resize(out.size());
+        for (size_t i = 0; i < out.size(); i++) {
+            (*this)[i] = out[i];
+        }
+        return true;
+    }
+
+    bool clip_back_in_place(
+        const qplane3d &plane, float_type on_epsilon = DEFAULT_ON_EPSILON, bool keepon = false)
+    {
+        const size_t n = size();
+        if (n <= 32) {
+            float_type dists[33];
+            planeside_t sides[33];
+            size_t c_front = 0, c_back = 0;
+            vec3_type *pts = storage.fast_data();
+
+            for (size_t i = 0; i < n; i++) {
+                const float_type dot = plane.distance_to(pts ? pts[i] : at(i));
+                dists[i] = dot;
+                if (dot > on_epsilon) {
+                    sides[i] = SIDE_FRONT;
+                    c_front++;
+                } else if (dot < -on_epsilon) {
+                    sides[i] = SIDE_BACK;
+                    c_back++;
+                } else {
+                    sides[i] = SIDE_ON;
+                }
+            }
+
+            if (keepon && !c_front && !c_back)
+                return false;
+            if (!c_front)
+                return true;
+            if (!c_back)
+                return false;
+
+            sides[n] = sides[0];
+            dists[n] = dists[0];
+
+            vec3_type out[36];
+            size_t out_n = 0;
+
+            for (size_t i = 0; i < n; i++) {
+                const vec3_type &p1 = pts ? pts[i] : at(i);
+                if (sides[i] == SIDE_ON) {
+                    out[out_n++] = p1;
+                    continue;
+                } else if (sides[i] == SIDE_BACK) {
+                    out[out_n++] = p1;
+                }
+                if (sides[i + 1] == SIDE_ON || sides[i + 1] == sides[i])
+                    continue;
+                const size_t next_i = (i + 1 == n) ? 0 : (i + 1);
+                const vec3_type &p2 = pts ? pts[next_i] : at(next_i);
+                const float_type dot = dists[i] / (dists[i] - dists[i + 1]);
+                vec3_type mid;
+                for (size_t j = 0; j < 3; j++) {
+                    if (plane.normal[j] == 1)
+                        mid[j] = plane.dist;
+                    else if (plane.normal[j] == -1)
+                        mid[j] = -plane.dist;
+                    else
+                        mid[j] = p1[j] + dot * (p2[j] - p1[j]);
+                }
+                out[out_n++] = mid;
+            }
+
+            resize(out_n);
+            if (vec3_type *dst = storage.fast_data()) {
+                memcpy(dst, out, out_n * sizeof(vec3_type));
+            } else {
+                for (size_t i = 0; i < out_n; i++) {
+                    (*this)[i] = out[i];
+                }
+            }
+            return true;
+        }
+
+        std::vector<float_type> dists_heap(n + 1);
+        std::vector<planeside_t> sides_heap(n + 1);
+        float_type *dists = dists_heap.data();
+        planeside_t *sides = sides_heap.data();
+        std::array<size_t, SIDE_TOTAL> counts = calc_sides(plane, dists, sides, on_epsilon);
+
+        if (keepon && !counts[SIDE_FRONT] && !counts[SIDE_BACK])
+            return false;
+        if (!counts[SIDE_FRONT])
+            return true;
+        if (!counts[SIDE_BACK])
+            return false;
+
+        std::vector<vec3_type> out;
+        out.reserve(n + 4);
+        for (size_t i = 0; i < n; i++) {
+            const vec3_type &p1 = at(i);
+            if (sides[i] == SIDE_ON) {
+                out.push_back(p1);
+                continue;
+            } else if (sides[i] == SIDE_BACK) {
+                out.push_back(p1);
+            }
+            if (sides[i + 1] == SIDE_ON || sides[i + 1] == sides[i])
+                continue;
+            const vec3_type &p2 = at((i + 1 == n) ? 0 : (i + 1));
+            const float_type dot = dists[i] / (dists[i] - dists[i + 1]);
+            vec3_type mid;
+            for (size_t j = 0; j < 3; j++) {
+                if (plane.normal[j] == 1)
+                    mid[j] = plane.dist;
+                else if (plane.normal[j] == -1)
+                    mid[j] = -plane.dist;
+                else
+                    mid[j] = p1[j] + dot * (p2[j] - p1[j]);
+            }
+            out.push_back(mid);
+        }
+        resize(out.size());
+        for (size_t i = 0; i < out.size(); i++) {
+            (*this)[i] = out[i];
+        }
+        return true;
     }
 
     /*
