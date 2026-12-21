@@ -42,9 +42,7 @@ source code.
 ## Changes in this fork
 
 [ericw-tools-plus](https://github.com/timbergeron/ericw-tools-plus) builds on
-[ericw-tools](https://github.com/ericwa/ericw-tools) with the changes below. To
-get them, clone this repository instead of the upstream one in the build
-instructions.
+[ericw-tools](https://github.com/ericwa/ericw-tools) with the changes below.
 
 ### bsputil: more faithful `--decompile`
 
@@ -103,8 +101,8 @@ NOTE: Builds using Ubuntu's embree packages produce a significantly slower `ligh
 ```bash
 sudo apt update
 sudo apt install libembree-dev libtbb-dev cmake build-essential g++ qt6-base-dev
-git clone --recursive https://github.com/ericwa/ericw-tools
-cd ericw-tools
+git clone --recursive https://github.com/timbergeron/ericw-tools-plus
+cd ericw-tools-plus
 mkdir build
 cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
@@ -132,13 +130,13 @@ cd vcpkg
 cd ..
 ```
 
-Next, clone the ericw-tools git repository + submodules:
+Next, clone the ericw-tools-plus git repository + submodules:
 
 ```bat
-git clone --recursive https://github.com/ericwa/ericw-tools
+git clone --recursive https://github.com/timbergeron/ericw-tools-plus
 ```
 
-Open the `ericw-tools` folder in VS2022 (or higher) as a CMake project.
+Open the `ericw-tools-plus` folder in VS2022 (or higher) as a CMake project.
 
 Go to "Project -> CMake Settings". Under "CMake Toolchain File", press the "..." button and browse to `vcpkg\scripts\buildsystems\vcpkg.cmake`. Then press "Save" to save your CMakeSettings.json.
 
@@ -156,8 +154,8 @@ Once CMake finishes, you should be able to select e.g. `qbsp.exe (qbsp\qbsp.exe)
 ```
 brew install embree tbb qt@6 cmake
 python3 -m pip install sphinx_rtd_theme
-git clone --recursive https://github.com/ericwa/ericw-tools
-cd ericw-tools
+git clone --recursive https://github.com/timbergeron/ericw-tools-plus
+cd ericw-tools-plus
 mkdir build
 cd build
 cmake .. -DCMAKE_PREFIX_PATH="$(brew --prefix embree);$(brew --prefix tbb)" -DCMAKE_BUILD_TYPE=Release
