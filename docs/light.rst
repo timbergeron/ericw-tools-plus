@@ -122,6 +122,12 @@ Performance
    Calculate even more samples (4x4) and average the results for
    smoother shadows.
 
+.. option:: -bouncefull
+
+   When used with :option:`-extra` or :option:`-extra4`, trace bounce lighting for
+   every extra sample. By default it's only traced once per lightmap pixel, which is
+   much faster and nearly identical. Direct lighting always uses all of the extra samples.
+
 .. option:: -gate n
 
    Set a minimum light level, below which can be considered zero

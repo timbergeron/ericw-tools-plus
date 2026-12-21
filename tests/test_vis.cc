@@ -195,3 +195,48 @@ TEST(vis, q1NoambientFuncGroup)
     // sky in this room has func_group with "_noambient" "1"
     EXPECT_EQ(other_room_leaf->ambient_level[AMBIENT_SKY], 0);
 }
+
+TEST(vis, q2PhsIsUnionOfVisiblePvs)
+{
+    auto [bsp, bspx] = QbspVisLight_Q2("q2_detail_leak_test.map", {}, runvis_t::yes);
+
+    const int numclusters = static_cast<int>(bsp.dvis.bit_offsets.size());
+    const size_t rowbytes = (numclusters + 7) / 8;
+
+    // CalcPHS used to drop the trailing bytes of rows that aren't a multiple of the machine word size
+    ASSERT_NE(rowbytes % sizeof(uint64_t), 0);
+
+    auto decompress_row = [&](vistype_t type, int cluster) {
+        std::vector<uint8_t> row(rowbytes);
+        const uint8_t *bits = bsp.dvis.bits.data();
+        DecompressVis(bits + bsp.dvis.get_bit_offset(type, cluster), bits + bsp.dvis.bits.size(), row.data(),
+            row.data() + row.size());
+        return row;
+    };
+
+    std::vector<std::vector<uint8_t>> pvs;
+    for (int i = 0; i < numclusters; ++i) {
+        pvs.push_back(decompress_row(VIS_PVS, i));
+    }
+
+    bool any_heard_but_not_seen = false;
+
+    for (int i = 0; i < numclusters; ++i) {
+        SCOPED_TRACE(fmt::format("cluster {}", i));
+
+        std::vector<uint8_t> expected = pvs[i];
+        for (int j = 0; j < numclusters; ++j) {
+            if (pvs[i][j >> 3] & (1 << (j & 7))) {
+                for (size_t k = 0; k < rowbytes; ++k) {
+                    expected[k] |= pvs[j][k];
+                }
+            }
+        }
+
+        EXPECT_EQ(decompress_row(VIS_PHS, i), expected);
+        any_heard_but_not_seen |= (expected != pvs[i]);
+    }
+
+    // otherwise this test wouldn't be checking anything
+    EXPECT_TRUE(any_heard_but_not_seen);
+}

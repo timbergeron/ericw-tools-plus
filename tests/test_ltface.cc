@@ -1545,3 +1545,50 @@ TEST(ltfaceQ1, bouncecolorscaleLightgrids)
         EXPECT_EQ(qvec3b(255, 255, 255), colors[5]); // -z
     }
 }
+
+TEST(ltfaceQ1, bounceSupersampling)
+{
+    SCOPED_TRACE("with -extra4, bounce lighting traced once per luxel should closely match -bouncefull");
+
+    const auto none = QbspVisLight_Q1("q1_light_bounce_noshadow.map", {"-extra4", "-bounce", "0"});
+    const auto fast = QbspVisLight_Q1("q1_light_bounce_noshadow.map", {"-extra4", "-bounce", "1"});
+    const auto full = QbspVisLight_Q1("q1_light_bounce_noshadow.map", {"-extra4", "-bounce", "1", "-bouncefull"});
+
+    ASSERT_EQ(fast.bsp.dfaces.size(), full.bsp.dfaces.size());
+    ASSERT_EQ(none.bsp.dfaces.size(), full.bsp.dfaces.size());
+
+    // NOTE: compare face by face, since the order of faces within the lighting lump isn't deterministic
+    double total_diff = 0;
+    double total_bounce = 0;
+    int max_diff = 0;
+    int num_luxels = 0;
+
+    for (size_t i = 0; i < full.bsp.dfaces.size(); ++i) {
+        const mface_t &face = full.bsp.dfaces[i];
+        const int fast_ofs = fast.bsp.dfaces[i].lightofs;
+        const int none_ofs = none.bsp.dfaces[i].lightofs;
+        ASSERT_EQ(face.lightofs < 0, fast_ofs < 0);
+        if (face.lightofs < 0) {
+            continue;
+        }
+
+        const faceextents_t extents(face, full.bsp, LMSCALE_DEFAULT);
+        for (int x = 0; x < extents.width(); ++x) {
+            for (int y = 0; y < extents.height(); ++y) {
+                const int a = LM_Sample(&full.bsp, &face, nullptr, extents, face.lightofs, {x, y})[0];
+                const int b = LM_Sample(&fast.bsp, &face, nullptr, extents, fast_ofs, {x, y})[0];
+                const int c = none_ofs < 0 ? 0 : LM_Sample(&none.bsp, &face, nullptr, extents, none_ofs, {x, y})[0];
+                total_diff += std::abs(a - b);
+                total_bounce += a - c;
+                max_diff = std::max(max_diff, std::abs(a - b));
+                ++num_luxels;
+            }
+        }
+    }
+
+    ASSERT_GT(num_luxels, 0);
+    // make sure this map has significant bounce lighting
+    EXPECT_GT(total_bounce / num_luxels, 5.0);
+    EXPECT_LT(total_diff / num_luxels, 1.0);
+    EXPECT_LE(max_diff, 16);
+}

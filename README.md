@@ -51,10 +51,11 @@ to build without Metal on macOS, pass `-DENABLE_METAL=OFF` to CMake.
 
 - **CPU Embree optimizations**:
   - Embree 4 native-width SIMD ray packets & SBVH spatial splits (`trace_embree.cc`), BVH/spatial light culling, and multithreaded/cache-friendly `CalculateVertexNormals` (`12.8×`), `MakeFaceCache` (`12.6×`), `CreateLightmapSurfaces` (`20.6×`), and `Post-Processing` (`58.5×`).
+  - Luxel-rate indirect bounce with `-extra` / `-extra4`: bounce light is traced once per luxel instead of once per supersample (opt-out via `-bouncefull`).
 - **Metal GPU raytracing (`-gpu` or `LIGHT_FORCE_GPU=1`, macOS / Apple Silicon)**:
   - Unified `MTLPrimitiveAccelerationStructure` + `MTLIntersectionFunctionTable` with full `Embree_FilterFuncN` parity (`channelmask`, `shadowworldonly`, `shadowself`, `switchableshadow`, alpha-tested `{` fences, glass tinting/opacity).
   - GPU wavefront raytracing for direct entity lights, sky/sun, ambient occlusion (`-dirt`), surface/emissive lights (`-emissivequality`), multi-bounce Lightcuts indirect lighting (`-bounce`), and 6-sided directional `LIGHTGRIDS` (`-lightgrid`, `-lightgrid_format lightgrids`).
-  - Luxel-rate decimated indirect bounce (`-extra 2` / `-extra 4`; opt-out via `LIGHT_GPU_BOUNCE_FULL=1`), exact-normal spatial cluster batching (bounce & LightGrid), sky-leaf PVS culling (opt-out via `LIGHT_GPU_NO_SKY_PVS=1`), and tight entity AABB + spotlight cone culling.
+  - Luxel-rate decimated indirect bounce (`-extra 2` / `-extra 4`; opt-out via `-bouncefull` or `LIGHT_GPU_BOUNCE_FULL=1`), exact-normal spatial cluster batching (bounce & LightGrid), sky-leaf PVS culling (opt-out via `LIGHT_GPU_NO_SKY_PVS=1`), and tight entity AABB + spotlight cone culling.
   - Verified against `47/47` Metal GPU `light` unit tests (`LIGHT_FORCE_GPU=1`).
 - **Measured benchmarks (Apple M1 Pro)**:
 

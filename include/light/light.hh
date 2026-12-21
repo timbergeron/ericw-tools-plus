@@ -419,6 +419,7 @@ public:
     setting_set radlights;
     setting_int32 lightmap_scale;
     setting_extra extra;
+    setting_bool bouncefull;
     setting_enum<emissivequality_t> emissivequality;
     setting_enum<visapprox_t> visapprox;
     setting_func lit;

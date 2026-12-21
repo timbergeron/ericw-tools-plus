@@ -2809,6 +2809,64 @@ static inline float AabbSupportMin(const aabb3f &b, const qvec3f &dir)
            (dir[2] >= 0.0f ? b.mins()[2] : b.maxs()[2]) * dir[2];
 }
 
+/**
+ * Bounce lighting is low frequency, so when supersampling (-extra/-extra4) it's only traced once per output luxel,
+ * and the result is shared by all of that luxel's supersamples.
+ */
+static bool ShouldDecimateBounce(std::optional<size_t> bounce_depth)
+{
+    return bounce_depth.has_value() && light_options.extra.value() > 1 && !light_options.bouncefull.value();
+}
+
+/**
+ * Returns the index of the unoccluded sample closest to the center of the given output luxel,
+ * or -1 if they're all occluded.
+ */
+static int LuxelRepresentativeSample(const lightsurf_t &lightsurf, int lu, int lv, int extra)
+{
+    const float half_e = (static_cast<float>(extra) - 1.0f) * 0.5f;
+    int best_si = -1;
+    float best_d2 = FLT_MAX;
+    for (int dt = 0; dt < extra; ++dt) {
+        const float dy = static_cast<float>(dt) - half_e;
+        const int row = (lv * extra + dt) * lightsurf.width + lu * extra;
+        for (int ds = 0; ds < extra; ++ds) {
+            const int si = row + ds;
+            if (!lightsurf.samples[si].occluded) {
+                const float dx = static_cast<float>(ds) - half_e;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best_si = si;
+                }
+            }
+        }
+    }
+    return best_si;
+}
+
+/**
+ * Adds light to all unoccluded supersamples of the given output luxel (numbered in row-major order).
+ */
+static void AddLightToLuxel(
+    const lightsurf_t &lightsurf, lightmap_t &lightmap, int luxel, int extra, const qvec3f &color)
+{
+    const int lw = lightsurf.width / extra;
+    const int s0 = (luxel % lw) * extra;
+    const int t0 = (luxel / lw) * extra;
+    for (int dt = 0; dt < extra; ++dt) {
+        const int row = (t0 + dt) * lightsurf.width + s0;
+        for (int ds = 0; ds < extra; ++ds) {
+            const int si = row + ds;
+            if (!lightsurf.samples[si].occluded) {
+                const qvec3f indirect = color * lightsurf.samples[si].dirtscale_default;
+                lightmap.samples[si].color += indirect;
+                lightmap.bounce_color += indirect;
+            }
+        }
+    }
+}
+
 static void // mxd
 LightFace_SurfaceLight(const mbsp_t *bsp, lightsurf_t *lightsurf, lightmapdict_t *lightmaps,
     std::optional<size_t> bounce_depth, float standard_scale, float sky_scale, float hotspot_clamp)
@@ -2845,10 +2903,27 @@ LightFace_SurfaceLight(const mbsp_t *bsp, lightsurf_t *lightsurf, lightmapdict_t
     thread_local static std::vector<compact_sample_t> unocc_samples;
     unocc_samples.clear();
     unocc_samples.reserve(lightsurf->unoccluded_count);
-    for (size_t i = 0; i < lightsurf->samples.size(); ++i) {
-        const auto &s = lightsurf->samples[i];
-        if (!s.occluded) {
-            unocc_samples.push_back(compact_sample_t{s.point, s.normal, static_cast<int>(i)});
+    const int extra = light_options.extra.value();
+    const bool decimate_bounce = ShouldDecimateBounce(bounce_depth);
+    if (decimate_bounce) {
+        // compact_sample_t::index is a luxel index here, see AddLightToLuxel
+        const int lw = lightsurf->width / extra;
+        const int lh = lightsurf->height / extra;
+        for (int lv = 0; lv < lh; ++lv) {
+            for (int lu = 0; lu < lw; ++lu) {
+                const int si = LuxelRepresentativeSample(*lightsurf, lu, lv, extra);
+                if (si >= 0) {
+                    const auto &s = lightsurf->samples[si];
+                    unocc_samples.push_back(compact_sample_t{s.point, s.normal, lv * lw + lu});
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < lightsurf->samples.size(); ++i) {
+            const auto &s = lightsurf->samples[i];
+            if (!s.occluded) {
+                unocc_samples.push_back(compact_sample_t{s.point, s.normal, static_cast<int>(i)});
+            }
         }
     }
     const compact_sample_t *cs_ptr = unocc_samples.data();
@@ -2880,6 +2955,11 @@ LightFace_SurfaceLight(const mbsp_t *bsp, lightsurf_t *lightsurf, lightmapdict_t
             const ray_io &ray = rs.getRay(j);
             const int i = ray.index;
             qvec3f indirect = rs.getPushedRayColor(j);
+
+            if (decimate_bounce) {
+                AddLightToLuxel(*lightsurf, *lightmap, i, extra, indirect);
+                continue;
+            }
 
             // Use dirt scaling on the surface lighting.
             indirect *= lightsurf->samples[i].dirtscale_default;
@@ -6300,7 +6380,7 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
     constexpr size_t MAX_SLICE_POINTS = 96;
     constexpr size_t TARGET_BATCH_CANDIDATES = 64ull * 1024ull * 1024ull;
     const int extra = light_options.extra.value();
-    const bool decimate_bounce = bounce_depth.has_value() && (extra > 1) && !GpuBounceFullSupersample();
+    const bool decimate_bounce = ShouldDecimateBounce(bounce_depth) && !GpuBounceFullSupersample();
     const size_t pvssize = DecompressedVisSize(bsp);
 
     struct vpl_face_cluster_t
@@ -6538,28 +6618,12 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
                     switch_face_style(tm.face_idx, tm.style);
                     lightsurf_t &ls = light_surfaces[tm.face_idx];
                     if (decimate_bounce) {
-                        const int lw = ls.width / extra;
                         for (uint32_t j = 0; j < tm.sample_count; ++j) {
                             if (res[j].hit_flag <= 0.0f) {
                                 continue;
                             }
-                            const uint32_t lux = orig_ids[j];
-                            const int lu = static_cast<int>(lux % static_cast<uint32_t>(lw));
-                            const int lv = static_cast<int>(lux / static_cast<uint32_t>(lw));
-                            const qvec3f raw_col{res[j].r, res[j].g, res[j].b};
-                            const int t0 = lv * extra;
-                            const int s0 = lu * extra;
-                            for (int dt = 0; dt < extra; ++dt) {
-                                const int row = (t0 + dt) * ls.width + s0;
-                                for (int ds = 0; ds < extra; ++ds) {
-                                    const int si = row + ds;
-                                    if (!ls.samples[si].occluded) {
-                                        const qvec3f indirect = raw_col * ls.samples[si].dirtscale_default;
-                                        cached_lm->samples[si].color += indirect;
-                                        cached_lm->bounce_color += indirect;
-                                    }
-                                }
-                            }
+                            AddLightToLuxel(ls, *cached_lm, static_cast<int>(orig_ids[j]), extra,
+                                qvec3f{res[j].r, res[j].g, res[j].b});
                         }
                     } else {
                         for (uint32_t j = 0; j < tm.sample_count; ++j) {
@@ -6584,24 +6648,8 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
                         switch_face_style(fi, tm.style);
                         lightsurf_t &ls = light_surfaces[fi];
                         if (decimate_bounce) {
-                            const int lw = ls.width / extra;
-                            const uint32_t lux = orig_ids[j];
-                            const int lu = static_cast<int>(lux % static_cast<uint32_t>(lw));
-                            const int lv = static_cast<int>(lux / static_cast<uint32_t>(lw));
-                            const qvec3f raw_col{res[j].r, res[j].g, res[j].b};
-                            const int t0 = lv * extra;
-                            const int s0 = lu * extra;
-                            for (int dt = 0; dt < extra; ++dt) {
-                                const int row = (t0 + dt) * ls.width + s0;
-                                for (int ds = 0; ds < extra; ++ds) {
-                                    const int si = row + ds;
-                                    if (!ls.samples[si].occluded) {
-                                        const qvec3f indirect = raw_col * ls.samples[si].dirtscale_default;
-                                        cached_lm->samples[si].color += indirect;
-                                        cached_lm->bounce_color += indirect;
-                                    }
-                                }
-                            }
+                            AddLightToLuxel(ls, *cached_lm, static_cast<int>(orig_ids[j]), extra,
+                                qvec3f{res[j].r, res[j].g, res[j].b});
                         } else {
                             const uint32_t si = orig_ids[j];
                             const qvec3f indirect =
@@ -6771,28 +6819,9 @@ static void RunGpuSurfaceLightPass(const mbsp_t *bsp, std::span<lightsurf_t> lig
                     if (decimate_bounce) {
                         const int lw = ls.width / extra;
                         const int lh = ls.height / extra;
-                        const float half_e = (static_cast<float>(extra) - 1.0f) * 0.5f;
                         for (int lv = 0; lv < lh; ++lv) {
-                            const int t0 = lv * extra;
                             for (int lu = 0; lu < lw; ++lu) {
-                                const int s0 = lu * extra;
-                                int best_si = -1;
-                                float best_d2 = FLT_MAX;
-                                for (int dt = 0; dt < extra; ++dt) {
-                                    const float dy = static_cast<float>(dt) - half_e;
-                                    const int row = (t0 + dt) * ls.width + s0;
-                                    for (int ds = 0; ds < extra; ++ds) {
-                                        const int si = row + ds;
-                                        if (!ls.samples[si].occluded) {
-                                            const float dx = static_cast<float>(ds) - half_e;
-                                            const float d2 = dx * dx + dy * dy;
-                                            if (d2 < best_d2) {
-                                                best_d2 = d2;
-                                                best_si = si;
-                                            }
-                                        }
-                                    }
-                                }
+                                const int best_si = LuxelRepresentativeSample(ls, lu, lv, extra);
                                 if (best_si >= 0) {
                                     const auto &smp = ls.samples[best_si];
                                     sh.samples.push_back(metal_vpl_sample_t{
