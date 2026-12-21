@@ -1,10 +1,10 @@
-## ericw-tools
- - Website:         http://ericwa.github.io/ericw-tools
+## ericw-tools-plus
+ - Fork Repository: https://github.com/timbergeron/ericw-tools-plus
+ - Upstream:        http://ericwa.github.io/ericw-tools (https://github.com/ericwa/ericw-tools)
  - Documentation:
    - 2.0.0-alpha: https://ericw-tools.readthedocs.io
    - 0.18: [qbsp](https://ericwa.github.io/ericw-tools/doc/qbsp.html), [vis](https://ericwa.github.io/ericw-tools/doc/vis.html), [light](https://ericwa.github.io/ericw-tools/doc/light.html), [bspinfo](https://ericwa.github.io/ericw-tools/doc/bspinfo.html), [bsputil](https://ericwa.github.io/ericw-tools/doc/bsputil.html)
- - Maintainer:      Eric Wasylishen (AKA ericw)
- - Email:           ewasylishen@gmail.com
+ - Upstream Maintainer: Eric Wasylishen (AKA ericw) — ewasylishen@gmail.com
 
 ### Original tyurtils:
 
@@ -39,41 +39,75 @@ tools capabilities.  See changelog.md for a brief overview of recent
 changes or https://github.com/ericwa/ericw-tools for the full changelog and
 source code.
 
-## Changes in this fork
+## Changes & Optimizations in this fork
 
 [ericw-tools-plus](https://github.com/timbergeron/ericw-tools-plus) builds on
-[ericw-tools](https://github.com/ericwa/ericw-tools) with the changes below.
+[ericw-tools](https://github.com/ericwa/ericw-tools) with compile-time optimizations across
+`light`, `vis`, and `qbsp` (including optional Metal GPU acceleration on macOS / Apple Silicon)
+and higher-fidelity `bsputil --decompile`. Embree / CPU paths remain the default everywhere;
+to build without Metal on macOS, pass `-DENABLE_METAL=OFF` to CMake.
 
-### bsputil: more faithful `--decompile`
+### `light`: CPU optimizations & Metal GPU wavefront backend (`-gpu`)
+
+- **Metal GPU raytracing (`-gpu` or `LIGHT_FORCE_GPU=1`, macOS / Apple Silicon)**:
+  - Hardware-accelerated `MTLAccelerationStructure` wavefront raytracing for direct entity lights, sky/sun, ambient occlusion (`-dirt`), surface/emissive lights (`-emissivequality`), multi-bounce indirect lighting (`-bounce`), and lightgrids (`-lightgrid`, `-lightgrid_format lightgrids`).
+  - Indirect bounce decimation, spatial clustering, and backface/range culling on the GPU pipeline.
+- **CPU Embree optimizations**:
+  - BVH/spatial light culling, Embree packet ray batching, and reduced per-sample overhead in `ltface` and `trace_embree`.
+- **Measured benchmark (Apple M1 Pro)**:
+  - Full production compile of `ad_sepulcher.bsp` (`-gpu -extra4 -bounce 2 -emissivequality high -soft 4 -lightgrid -lightgrid_format lightgrids`): **`100.89s`** (down from `426.8s` on the initial Metal backend; upstream CPU takes ~2 hours on a 32-core Ryzen 7950X).
+  - Verified against `47/47` `light` unit tests under `LIGHT_FORCE_GPU=1`.
+
+```bash
+# Example: high-quality Metal GPU light compile on macOS
+./light/light -gpu -extra4 -bounce 2 -emissivequality high -soft 4 -lightgrid -lightgrid_format lightgrids mymap.bsp
+```
+
+### `vis`: CPU optimizations & Metal GPU acceleration (`-gpu`)
+
+- **CPU optimizations**: Faster bitset operations (`leafbits.hh`), portal flow/clipping hot-path tuning, and reduced synchronization overhead in `flow.cc` and `vis.cc`.
+- **Metal GPU backend (`-gpu`, macOS)**: Optional Metal compute acceleration (`vis_metal.mm`) for early visibility passes.
+
+```bash
+# Example: Metal GPU vis compile on macOS
+./vis/vis -gpu mymap.bsp
+```
+
+### `qbsp`: algorithmic, allocation & parallelism optimizations
+
+- **`BrushBSP` & `SplitBrush`**:
+  - O(1) axial-box fast path in `SplitBrush` (skipping `BaseWindingForPlane`, per-face clipping, `update_bounds`, and `BrushVolume` for axis-aligned cuboids split by axial planes).
+  - Zero-copy unsplit face-winding stealing in `SplitBrush` (with exact restoration on degenerate fallback) and sqrt-free planar convex `BrushVolume`.
+  - Lazy axial-box `node->volume` (materialized only on non-axial splits), cheap `SplitPlaneMetric` filtering before `CheckPlaneAgainstVolume`, generation-stamped seen/failed plane caches, and flat SoA bounds arrays + `tbb::parallel_for` in `SelectSplitPlane`.
+  - Thread-local BSP stats (eliminating millions of global mutex locks), batched `tree.nodes.grow_by(64)` allocation, and subtree task-spawning cutoffs.
+- **`ChopBrushes`**: Dynamic 128-unit spatial hash grid with `uint64_t` midpoint ordering, reducing brush chopping from `O(N^2)` to `O(N)` while preserving exact brush order.
+- **Portals, `FillOutside`, `CountLeafs`, & `polylib`**:
+  - Direct emission into thread-local `std::deque<portal_t>` slabs with lock-free atomic node-portal linking, zero-allocation single-portal tree descent (`ClipSinglePortalToTree_r`), parallel portal/node destruction in `tree_t::clear()` / `FreeTreePortals`, and skipped unused `CalcTreeBounds` on collision hulls (Hull 1 & 2).
+  - Branchless contiguous-storage `clip_front_in_place`, `clip_back_in_place`, and `clip_move` in `polylib.hh`.
+  - Parallel `ClearOccupied`, `OutLeafsToSolid`, `MarkVisibleBrushSides` (with atomic already-visible skip + O(1) `planenum` fast match), flat-vector BFS queues, direct occupied-leaf collection (removing full-tree `FindOccupiedLeafs` walks), single-pass parallel `CountLeafs`, and throttled `percent_clock` updates.
+- **Bugfix**: Fixed an infinite loop / hang in `GetBrushExtents` (`qbsp/map.cc`) caused by unsigned `faces.size() - 2` underflow on degenerate brushes with fewer than 3 unique planes, plus guarded `CalculateWorldExtent` against `-inf` when all brushes are degenerate.
+- **Measured benchmarks (Apple M1 Pro)**:
+
+| Map / Workload | Upstream `qbsp` | `ericw-tools-plus` | Speedup |
+|---|---:|---:|---:|
+| `base1-test.map` (`-bsp2 -v -loghulls`, 1,661 brushes) | `4.63s` | `2.40s–2.59s` | **1.8×–1.9×** |
+| `base1-test.map` (`-bsp2` default) | `3.90s` | `2.81s` | **1.4×** |
+| `base1_2x2.map` (`-bsp2 -v -loghulls`, 6,632 brushes) | `34.24s` | **`14.54s`** | **2.35×** |
+| `base1_2x2.map` (`-bsp2` default) | `36.40s` | **`14.74s`** | **2.47×** |
+| `base1_3x3.map` (`-bsp2 -v -loghulls`, 14,949 brushes) | — | **`23.62s`** (`ChopBrushes` `0.53s`/`0.74s`, 9.07M portals in `0.98s`) | linear scaling |
+| `qbsp` + `polylib` test suite (127 tests) | `2.39s` | **`0.96s`** | **2.48×** |
+
+### `bsputil`: more faithful `--decompile`
 
 For Quake maps, `bsputil --decompile mymap.bsp` writes `mymap.decompile.map` and now:
 
 - Restores texture names and alignment, using Valve 220 texture axes.
-- Uses the exact brushes, including `clip`, if the map was built with
-  `qbsp -wrbrushes`.
-- Otherwise rebuilds brushes from the BSP leaves, joining the fragments that
-  the compiler split apart.
-- Recovers invisible `clip` brushes from the collision hulls, including
-  ramps, wedges and other sloped shapes.
-- Restores `func_detail_wall`, `func_detail_fence`, `func_detail_illusionary`
-  and `func_illusionary_visblocker` brushes where they left traces in the BSP.
+- Uses the exact brushes, including `clip`, if the map was built with `qbsp -wrbrushes`.
+- Otherwise rebuilds brushes from the BSP leaves, joining the fragments that the compiler split apart.
+- Recovers invisible `clip` brushes from the collision hulls, including ramps, wedges, and other sloped shapes (`0.00%` collision mismatch on E1M1, sloped-clip test maps, and randomized odd-clip benchmarks; fuzz-tested across 60 corrupted BSPs).
+- Restores `func_detail_wall`, `func_detail_fence`, `func_detail_illusionary`, and `func_illusionary_visblocker` brushes where they left traces in the BSP.
 
-Compiling discards some information for good, such as brush grouping, plain
-`func_detail`, and the parts of `clip` brushes buried in other brushes. See the
-[bsputil documentation](docs/bsputil.rst) for details and limitations.
-
-### light and vis: Metal GPU support on macOS
-
-- `light -gpu` traces rays on the GPU, for Macs with Metal raytracing support.
-- `vis -gpu` runs the early visibility passes on the GPU.
-
-Both are off by default and use the CPU if Metal isn't available. To build
-without them, pass `-DENABLE_METAL=OFF` to CMake.
-
-### Performance and fixes
-
-- `qbsp`, `vis` and `light` have been optimized on the CPU as well.
-- `qbsp` no longer hangs on degenerate brushes whose sides all lie on one plane.
+Compiling discards some information for good, such as brush grouping, plain `func_detail`, and the parts of `clip` brushes buried in other brushes. See the [bsputil documentation](docs/bsputil.rst) for details and limitations.
 
 ## Compiling
 
@@ -149,9 +183,9 @@ Once CMake finishes, you should be able to select e.g. `qbsp.exe (qbsp\qbsp.exe)
 
   (see: https://youtrack.jetbrains.com/issue/CPP-29559/Clion-LLDB-does-not-break-on-SEH-exceptions-within-GTest)
 
-### macOS 10.15+
+### macOS 10.15+ (with Metal GPU support for `light -gpu` and `vis -gpu`)
 
-```
+```bash
 brew install embree tbb qt@6 cmake
 python3 -m pip install sphinx_rtd_theme
 git clone --recursive https://github.com/timbergeron/ericw-tools-plus
@@ -159,7 +193,7 @@ cd ericw-tools-plus
 mkdir build
 cd build
 cmake .. -DCMAKE_PREFIX_PATH="$(brew --prefix embree);$(brew --prefix tbb)" -DCMAKE_BUILD_TYPE=Release
-make
+cmake --build . -j8
 ```
 
 ## Credits
