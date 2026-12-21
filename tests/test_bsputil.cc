@@ -103,6 +103,48 @@ TEST(bsputil, decompileLeafBrushes)
     }
 }
 
+TEST(bsputil, decompileWorldCollision)
+{
+    auto check = [](const std::string &stem, const std::vector<qvec3d> &points) {
+        SCOPED_TRACE(stem);
+        const auto [bsp, bspx, prt] = LoadTestmapQ1(stem + ".map");
+        ASSERT_FALSE(bspx.contains("BRUSHLIST"));
+        const auto name = stem + "-decompile-collision.map";
+        std::ofstream file(fs::path(testmaps_dir) / name);
+        DecompileBSP(&bsp, {}, file, bspx);
+        file.close();
+
+        const auto [rebuilt, entries, portals] = LoadTestmapQ1(name);
+        ASSERT_TRUE(portals);
+        CheckFilled(rebuilt);
+        for (int hull : {0, 1, 2}) {
+            SCOPED_TRACE(hull);
+            for (const auto &point : points) {
+                EXPECT_EQ(BSP_FindContentsAtPoint(&bsp, hull, &bsp.dmodels[0], point),
+                    BSP_FindContentsAtPoint(&rebuilt, hull, &rebuilt.dmodels[0], point))
+                    << point;
+            }
+        }
+    };
+
+    // A world clip brush touches the floor and shares a hull boundary with
+    // a visible column. Probe both sides of each expanded edge.
+    std::vector<qvec3d> points;
+    for (double x : {543.5, 544.5, 576., 607.5, 608.5, 623.5, 624.5}) {
+        for (double y : {-48.5, -47.5, -32.5, -31.5, 0., 31.5, 32.5, 47.5, 48.5}) {
+            for (double z : {-56.5, -55.5, -24., 0., 39.5, 40.5}) {
+                points.emplace_back(x, y, z);
+            }
+        }
+    }
+    check("q1_hull1_content_types", points);
+
+    // Clip rails in water, the open channel between them, and a slime pool
+    // with solid detail. Mirrored liquid surfaces must not change collision.
+    check("qbspfeatures", {{-17, -84, 58}, {160, -60, 50}, {138, -142, 110}, {140, -120, 56},
+                              {64, -130, 48}, {253, 28, 78}, {-30, 1, 36}, {275, 62, 69}});
+}
+
 TEST(bsputil, decompileLeafClipBox)
 {
     for (const auto *stem : {"q1_clip_func_wall", "q1_clip_and_solid_func_wall"}) {
@@ -144,6 +186,20 @@ TEST(bsputil, decompileLeafClipBox)
         if (!model.numfaces) {
             bsp.dmodels[1].headnode[0] = -1;
             EXPECT_TRUE(emitsClip());
+
+            // A slot in the middle of hull 2 leaves all eight corners solid.
+            // No brush in the original bounds can expand without blocking it.
+            auto split = [&](float x, int front, int back) {
+                auto &node = bsp.dclipnodes.emplace_back();
+                node.planenum = bsp.dplanes.size();
+                node.children[0] = front;
+                node.children[1] = back;
+                bsp.dplanes.push_back({{{1, 0, 0}, x}, static_cast<int>(plane_type_t::PLANE_X)});
+                return static_cast<int>(bsp.dclipnodes.size() - 1);
+            };
+            const int root = model.headnode[2];
+            bsp.dmodels[1].headnode[2] = split(97, root, split(95, CONTENTS_EMPTY, root));
+            EXPECT_FALSE(emitsClip());
         }
         // With conflicting player hulls there is no safe box to restore.
         bsp.dmodels[1].headnode[2] = CONTENTS_EMPTY;

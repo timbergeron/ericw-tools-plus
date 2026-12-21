@@ -119,9 +119,13 @@ Options
 
    When reconstructing Quake models from leaves, bsputil trims compiler
    padding and joins adjacent fragments if the result is convex and preserves
-   contents and visible texture boundaries. For brush entities it can also
-   restore a rectangular clip brush when both player collision hulls confirm
-   the same box. Other invisible clip geometry may be lost.
+   contents and visible texture boundaries. It also checks for invisible
+   barriers in the world and in brush entities by comparing the collision
+   hulls with the expanded visible geometry. It adds rectangular ``clip``
+   brushes only where their expanded volumes fit inside solid space in
+   every collision hull. Sloped barriers and hidden portions of brushes
+   may be lost. If the draw and collision hulls disagree about whether
+   the outside of the world is sealed, bsputil skips world clip recovery.
 
    Compiling can discard hidden textures, brush grouping and editor data.
    The decompiler estimates hidden textures from other sides of the brush.

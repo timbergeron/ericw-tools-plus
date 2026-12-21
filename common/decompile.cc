@@ -399,6 +399,17 @@ static std::vector<decomp_brush_face_t> BuildDecompFacesOnPlane(
     for (int i = 0; i < node->numfaces; i++) {
         const mface_t *face = BSP_GetFace(bsp, static_cast<int>(node->firstface) + i);
 
+        // Mirrored liquid faces can lie on a solid leaf (and vice versa).
+        // A mismatched texture would change the brush's collision on recompile.
+        if (task.leaf && task.model == &bsp->dmodels.front() && bsp->loadversion->game->id == GAME_QUAKE &&
+            !Face_TextureNameView(bsp, face).empty()) {
+            const int contents = Face_ContentsOrSurfaceFlags(bsp, face);
+            const bool liquid = ContentsOrSurfaceFlags_IsTranslucent(bsp, contents) ||
+                                ContentsOrSurfaceFlags_IsTranslucent(bsp, task.leaf->contents);
+            if (liquid && contents != task.leaf->contents) {
+                continue;
+            }
+        }
         decomp_brush_face_t decompFace(bsp, face);
 
         const double dp = qv::dot(plane.normal, decompFace.normal());
@@ -1488,66 +1499,279 @@ static aabb3d ModelBrushBounds(const mbsp_t *bsp, const dmodelh2_t &model)
     return {qvec3d(model.mins) - qvec3d(inset), qvec3d(model.maxs) + qvec3d(inset)};
 }
 
-// Test the entire clip tree against a proposed expanded box. Checking only
-// corner samples would miss holes, steps and separate solid islands.
-static bool ClipHullIsBox(const mbsp_t *bsp, int root, const aabb3d &box)
+// Bound the part of a box in front of a plane. Axial cuts are exact. For a
+// slope, move each face only as far as the most favorable corner permits.
+static std::optional<aabb3d> FrontBounds(aabb3d box, const qplane3d &plane)
 {
-    const qvec3d limit(std::numeric_limits<double>::infinity());
-    std::vector<std::pair<int, aabb3d>> pending{{root, {-limit, limit}}};
+    const auto &n = plane.normal;
+    qvec3d corner;
+    for (int i = 0; i < 3; ++i) {
+        corner[i] = n[i] < 0 ? box.mins()[i] : box.maxs()[i];
+    }
+    const double distance = plane.distance_to(corner);
+    if (distance <= 0) {
+        return {};
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!n[i]) {
+            continue;
+        }
+        const int j = (i + 1) % 3, k = (i + 2) % 3;
+        const double intercept = (plane.dist - corner[j] * n[j] - corner[k] * n[k]) / n[i];
+        if (n[i] > 0) {
+            box[0][i] = std::max(box.mins()[i], intercept);
+        } else {
+            box[1][i] = std::min(box.maxs()[i], intercept);
+        }
+    }
+    return box;
+}
+
+// Visit only leaves intersecting the query. A conservative bound on a
+// non-solid clip leaf can exclude a candidate, but cannot invent a blocker.
+template<typename Nodes, typename Visitor>
+static bool VisitHullRegions(const mbsp_t *bsp, const Nodes &nodes, int root, const aabb3d &query, Visitor visit)
+{
+    std::vector<std::pair<int, aabb3d>> pending{{root, query}};
     size_t visited = 0;
     while (!pending.empty()) {
         auto [node, region] = pending.back();
         pending.pop_back();
         if (node < 0) {
-            if ((node == CONTENTS_SOLID && box.contains(region)) ||
-                (node == CONTENTS_EMPTY && region.disjoint_or_touching(box))) {
-                continue;
+            if (!visit(node, region)) {
+                return false;
             }
+            continue;
+        }
+        // Decline inference on cyclic or excessively shared trees.
+        if (static_cast<size_t>(node) >= nodes.size() || ++visited > nodes.size()) {
             return false;
         }
-        // Decline inference on cyclic or excessively shared clip trees.
-        if (static_cast<size_t>(node) >= bsp->dclipnodes.size() || ++visited > bsp->dclipnodes.size()) {
+        const auto &split = nodes[node];
+        if (static_cast<size_t>(split.planenum) >= bsp->dplanes.size()) {
             return false;
         }
-        const auto &clip = bsp->dclipnodes[node];
-        if (static_cast<size_t>(clip.planenum) >= bsp->dplanes.size()) {
+        const qplane3d plane(bsp->dplanes[split.planenum]);
+        const double length2 = qv::length2(plane.normal);
+        if (!std::isfinite(plane.dist) || !std::isfinite(length2) || !length2) {
             return false;
         }
-        const auto &plane = bsp->dplanes[clip.planenum];
-        const auto axis = qv::indexOfLargestMagnitudeComponent(plane.normal);
-        qvec3f axial{};
-        axial[axis] = 1;
-        if (plane.normal != axial || !std::isfinite(plane.dist)) {
-            return false;
-        }
-        if (plane.dist < region.maxs()[axis]) {
-            auto front = region;
-            front[0][axis] = std::max<double>(plane.dist, region.mins()[axis]);
-            pending.emplace_back(clip.children[0], front);
-        }
-        if (plane.dist > region.mins()[axis]) {
-            region[1][axis] = std::min<double>(plane.dist, region.maxs()[axis]);
-            pending.emplace_back(clip.children[1], region);
+        for (int i : {0, 1}) {
+            if (auto part = FrontBounds(region, i ? -plane : plane)) {
+                pending.emplace_back(split.children[i], *part);
+            }
         }
     }
     return true;
 }
 
-// A clip brush is absent from hull zero. Recover a box around a submodel
-// only when both player hulls independently describe that exact volume.
-static bool HasClipBox(const mbsp_t *bsp, const dmodelh2_t &model, const aabb3d &box, const aabb3d &drawBounds)
+static aabb3d ExpandForHull(const aabb3d &brush, const aabb3d &hull)
+{
+    return {brush.mins() + hull.mins(), brush.maxs() + hull.maxs()};
+}
+
+// Brush points that could block any center in this region. Quake player
+// hulls are asymmetric in Z, so simply growing by half the size is incorrect.
+static aabb3d BrushFootprint(const aabb3d &region, const aabb3d &hull)
+{
+    return {region.mins() - hull.maxs(), region.maxs() - hull.mins()};
+}
+
+static bool UsableClipBox(const aabb3d &box)
+{
+    const auto size = box.size();
+    return std::min({size[0], size[1], size[2]}) > DEFAULT_ON_EPSILON;
+}
+
+// Subtract the overlap as up to six disjoint slabs. Drop numerical slivers
+// and abandon a query if complex geometry would fragment it excessively.
+static bool SubtractBox(std::vector<aabb3d> &parts, const aabb3d &cut)
+{
+    constexpr size_t maxFragments = 256;
+    auto append = [&](const aabb3d &box) {
+        if (UsableClipBox(box)) {
+            parts.push_back(box);
+        }
+    };
+    for (size_t i = parts.size(); i-- > 0;) {
+        auto box = parts[i];
+        if (box.disjoint_or_touching(cut)) {
+            continue;
+        }
+        parts[i] = parts.back();
+        parts.pop_back();
+        for (int axis = 0; axis < 3; ++axis) {
+            if (box.mins()[axis] < cut.mins()[axis]) {
+                auto slab = box;
+                slab[1][axis] = box[0][axis] = cut.mins()[axis];
+                append(slab);
+            }
+            if (box.maxs()[axis] > cut.maxs()[axis]) {
+                auto slab = box;
+                slab[0][axis] = box[1][axis] = cut.maxs()[axis];
+                append(slab);
+            }
+        }
+        if (parts.size() > maxFragments) {
+            return false;
+        }
+    }
+    return !parts.empty();
+}
+
+// Find collision that cannot be explained by expanding the visible solids
+// or by any of the clip brushes already recovered for this model.
+static std::vector<aabb3d> UnexplainedCollision(const mbsp_t *bsp, const dmodelh2_t &model,
+    const aabb3d &region, const aabb3d &hull, const std::vector<aabb3d> &clips)
+{
+    std::vector<aabb3d> parts{region};
+    if (model.headnode[0] >= 0 && !VisitHullRegions(bsp, bsp->dnodes, model.headnode[0], BrushFootprint(region, hull),
+            [&](int node, const aabb3d &box) {
+                const int contents = BSP_GetLeafFromNodeNum(bsp, node)->contents;
+                return (contents != CONTENTS_SOLID && contents != CONTENTS_SKY) ||
+                       SubtractBox(parts, ExpandForHull(box, hull));
+            })) {
+        return {};
+    }
+    for (const auto &clip : clips) {
+        if (!SubtractBox(parts, ExpandForHull(clip, hull))) {
+            return {};
+        }
+    }
+    return parts;
+}
+
+// Remove every location where the new brush would obstruct an open
+// clip leaf, including gaps inside the proposed box and in other hulls.
+static std::vector<aabb3d> ClipToSolidHulls(const mbsp_t *bsp, const dmodelh2_t &model, const aabb3d &seed)
 {
     const auto hulls = bsp->loadversion->game->get_hull_sizes();
-    if (hulls.size() < 3 || box.volume() <= 0 || drawBounds.grow(DEFAULT_ON_EPSILON).contains(box)) {
-        return false;
+    std::vector<aabb3d> parts{seed};
+    for (size_t h = 1; h < hulls.size(); ++h) {
+        if (!VisitHullRegions(bsp, bsp->dclipnodes, model.headnode[h], ExpandForHull(seed, hulls[h]),
+                [&](int contents, const aabb3d &box) {
+                    return contents == CONTENTS_SOLID || SubtractBox(parts, BrushFootprint(box, hulls[h]));
+                })) {
+            return {};
+        }
     }
-    for (int i : {1, 2}) {
-        const aabb3d expanded(box.mins() + hulls[i].mins(), box.maxs() + hulls[i].maxs());
-        if (!ClipHullIsBox(bsp, model.headnode[i], expanded)) {
+    return parts;
+}
+
+// A single clip brush surrounding a submodel can be recovered exactly,
+// even if a smaller visible solid obscures some of its collision.
+static bool HasClipBox(const mbsp_t *bsp, const dmodelh2_t &model, const aabb3d &box)
+{
+    const auto hulls = bsp->loadversion->game->get_hull_sizes();
+    const qvec3d limit(std::numeric_limits<float>::max());
+    for (size_t h = 1; h < hulls.size(); ++h) {
+        const auto expanded = ExpandForHull(box, hulls[h]);
+        if (!VisitHullRegions(bsp, bsp->dclipnodes, model.headnode[h], {-limit, limit},
+                [&](int type, const aabb3d &region) {
+                    return (type == CONTENTS_SOLID && expanded.contains(region)) ||
+                           (type == CONTENTS_EMPTY && region.disjoint_or_touching(expanded));
+                })) {
             return false;
         }
     }
     return true;
+}
+
+static void RecoverClipRegion(const mbsp_t *bsp, const dmodelh2_t &model, const aabb3d &bounds,
+    const aabb3d &region, const aabb3d &hull, std::vector<aabb3d> &clips)
+{
+    for (const auto &missing : UnexplainedCollision(bsp, model, region, hull, clips)) {
+        const auto seed = BrushFootprint(missing, hull).intersectWith(bounds);
+        if (!seed || !UsableClipBox(seed.bbox)) {
+            continue;
+        }
+        for (auto box : ClipToSolidHulls(bsp, model, seed.bbox)) {
+            const auto overlap = ExpandForHull(box, hull).intersectWith(missing);
+            if (!overlap || !UsableClipBox(overlap.bbox) ||
+                UnexplainedCollision(bsp, model, overlap.bbox, hull, clips).empty()) {
+                continue;
+            }
+            // Undo expansion on exposed sides. A narrow strip can be all
+            // that remains next to a solid wall, so keep the safe extent there.
+            for (int axis = 0; axis < 3; ++axis) {
+                const double lo = overlap.bbox.mins()[axis] - hull.mins()[axis];
+                const double hi = overlap.bbox.maxs()[axis] - hull.maxs()[axis];
+                if (hi - lo > DEFAULT_ON_EPSILON) {
+                    box[0][axis] = std::max(box.mins()[axis], lo);
+                    box[1][axis] = std::min(box.maxs()[axis], hi);
+                }
+            }
+            // BSP partitions can split a single barrier into several pieces.
+            // Only bridge those seams if the entire joined box is safe.
+            for (size_t i = clips.size(); i-- > 0;) {
+                if (box.disjoint(clips[i])) {
+                    continue;
+                }
+                const auto joined = box.unionWith(clips[i]);
+                const auto safe = ClipToSolidHulls(bsp, model, joined);
+                if (safe.size() == 1 && safe.front() == joined) {
+                    box = joined;
+                    clips.erase(clips.begin() + i);
+                    i = clips.size();
+                }
+            }
+            clips.push_back(box);
+        }
+    }
+}
+
+static std::vector<aabb3d> RecoverClipBoxes(
+    const mbsp_t *bsp, const dmodelh2_t &model, const aabb3d &bounds, const aabb3d &drawBounds)
+{
+    const auto hulls = bsp->loadversion->game->get_hull_sizes();
+    if (hulls.size() < 3 || !UsableClipBox(bounds) || model.headnode[1] == model.headnode[2]) {
+        return {};
+    }
+    for (size_t h = 1; h < hulls.size(); ++h) {
+        if (static_cast<size_t>(model.headnode[h]) >= bsp->dclipnodes.size()) {
+            return {};
+        }
+    }
+    const bool world = &model == &bsp->dmodels.front();
+    if (!world && !drawBounds.grow(DEFAULT_ON_EPSILON).contains(bounds) && HasClipBox(bsp, model, bounds)) {
+        return {bounds};
+    }
+
+    // When only the draw hull leaks, the compiler's outside fill looks
+    // like an enormous invisible brush. Do not try to reconstruct it.
+    if (world) {
+        const auto outside = bounds.maxs() + qvec3d(1);
+        if (model.headnode[0] < 0) {
+            return {};
+        }
+        const bool filled = BSP_FindContentsAtPoint(bsp, 0, &model, outside) == CONTENTS_SOLID;
+        for (size_t h = 1; h < hulls.size(); ++h) {
+            const auto point = outside + hulls[h].maxs();
+            if (!VisitHullRegions(bsp, bsp->dclipnodes, model.headnode[h], {point, point + qvec3d(1)},
+                    [&](int type, const aabb3d &) { return (type == CONTENTS_SOLID) == filled; })) {
+                return {};
+            }
+        }
+    }
+
+    std::vector<aabb3d> clips;
+    for (size_t h = 1; h < hulls.size(); ++h) {
+        const auto &hull = hulls[h];
+        bool hasAir = false;
+        const bool valid = VisitHullRegions(bsp, bsp->dclipnodes, model.headnode[h], ExpandForHull(bounds, hull),
+            [&](int contents, const aabb3d &region) {
+                if (contents != CONTENTS_SOLID) {
+                    hasAir = true;
+                    return true;
+                }
+                RecoverClipRegion(bsp, model, bounds, region, hull, clips);
+                return true;
+            });
+        if (!valid || (!hasAir && world)) {
+            return {};
+        }
+    }
+    return clips;
 }
 
 static std::vector<std::vector<compiled_brush_t>> DecompileModelLeaves(const mbsp_t *bsp,
@@ -1571,7 +1795,7 @@ static std::vector<std::vector<compiled_brush_t>> DecompileModelLeaves(const mbs
 
         groups.resize(tasks.size());
         tbb::parallel_for(static_cast<size_t>(0), tasks.size(), [&](size_t i) {
-            tasks[i].model = &model;
+            tasks[i].model = options.ignoreBrushes ? nullptr : &model;
             groups[i] = options.geometryOnly ? DecompileLeafTaskGeometryOnly(bsp, tasks[i], brush_offset)
                                              : DecompileLeafTask(bsp, options, tasks[i], brush_offset);
         });
@@ -1592,15 +1816,17 @@ static std::vector<std::vector<compiled_brush_t>> DecompileModelLeaves(const mbs
     }
 
     // A clip-only brush entity may have no draw nodes at all.
-    if (reconstruct && &model != &bsp->dmodels.front() && HasClipBox(bsp, model, bounds, drawBounds)) {
-        auto &brush = leaves.emplace_back();
-        brush.contents = contentflags_t::make(EWT_INVISCONTENTS_PLAYERCLIP);
-        brush.brush_offset = brush_offset;
-        for (const auto &plane : aabb_planes(bounds)) {
-            auto &side = brush.sides.emplace_back();
-            side.plane = plane;
-            side.texture_name = "clip";
-            side.valve = plane.normal;
+    if (reconstruct) {
+        for (const auto &box : RecoverClipBoxes(bsp, model, bounds, drawBounds)) {
+            auto &brush = leaves.emplace_back();
+            brush.contents = contentflags_t::make(EWT_INVISCONTENTS_PLAYERCLIP);
+            brush.brush_offset = brush_offset;
+            for (const auto &plane : aabb_planes(box)) {
+                auto &side = brush.sides.emplace_back();
+                side.plane = plane;
+                side.texture_name = "clip";
+                side.valve = plane.normal;
+            }
         }
     }
     groups.push_back(std::move(leaves));
