@@ -145,6 +145,59 @@ TEST(bsputil, decompileWorldCollision)
                               {64, -130, 48}, {253, 28, 78}, {-30, 1, 36}, {275, 62, 69}});
 }
 
+TEST(bsputil, decompileSlopedClip)
+{
+    // A ramp over stairs, a corner cut, a floating pyramid, an octagonal column,
+    // a ceiling wedge, a box, and a func_wall with a wedge on its side.
+    auto [bsp, bspx, prt] = LoadTestmapQ1("q1_clip_slopes.map");
+    ASSERT_FALSE(bspx.contains("BRUSHLIST"));
+    const std::string name = "q1_clip_slopes-decompile-clip.map";
+    const auto path = fs::path(testmaps_dir) / name;
+    auto countClips = [&]() {
+        std::ofstream file(path);
+        DecompileBSP(&bsp, {}, file, bspx);
+        file.close();
+        std::ifstream input(path);
+        size_t count = 0;
+        bool clip = false;
+        for (std::string line; std::getline(input, line);) {
+            clip |= line.find(" clip ") != std::string::npos;
+            if (line.starts_with('}')) {
+                count += clip;
+                clip = false;
+            }
+        }
+        return count;
+    };
+    EXPECT_EQ(countClips(), 7);
+
+    const auto [rebuilt, entries, portals] = LoadTestmapQ1(name);
+    ASSERT_TRUE(portals);
+    CheckFilled(rebuilt);
+    ASSERT_EQ(rebuilt.dmodels.size(), 2u);
+    for (size_t model : {0, 1}) {
+        CheckModelFaces(bsp, rebuilt, model);
+        for (int hull : {0, 1, 2}) {
+            size_t samples = 0, different = 0;
+            for (double x = 4.3; x < 768; x += 9) {
+                for (double y = 4.6; y < 768; y += 9) {
+                    for (double z = 3.4; z < 256; z += 9) {
+                        const qvec3d point{x, y, z};
+                        ++samples;
+                        different += BSP_FindContentsAtPoint(&bsp, hull, &bsp.dmodels[model], point) !=
+                                     BSP_FindContentsAtPoint(&rebuilt, hull, &rebuilt.dmodels[model], point);
+                    }
+                }
+            }
+            EXPECT_EQ(different, 0) << "model " << model << " hull " << hull << " of " << samples;
+        }
+    }
+
+    // Nothing is safe to restore if one of the hulls lets the player through.
+    bsp.dmodels[1].headnode[2] = CONTENTS_EMPTY;
+    EXPECT_EQ(countClips(), 6);
+}
+
 TEST(bsputil, decompileLeafClipBox)
 {
     for (const auto *stem : {"q1_clip_func_wall", "q1_clip_and_solid_func_wall"}) {
@@ -276,6 +329,48 @@ TEST(bsputil, decompileBrushList)
     }
 }
 
+TEST(bsputil, decompileDetail)
+{
+    // These entities are merged into the world, and Quake has no contents to describe them.
+    const std::vector<std::pair<std::string, std::vector<std::string>>> tests{
+        {"q1_detail_wall", {"func_detail_wall"}},
+        {"q1_detail_fence2", {"func_detail_fence", "func_detail_illusionary"}},
+        {"q1_csg_detail_fence_detail_wall", {"func_detail_fence"}},
+        {"qbsp_simple_worldspawn_detail_illusionary", {"func_detail_illusionary"}},
+        {"qbsp_water_detail_illusionary", {"func_detail_illusionary"}},
+        {"qbsp_water_detail_illusionary_mirrorinside", {"func_detail_illusionary", "_mirrorinside"}},
+        // The curtain is mirrored. Neither of the rooms it separates is a brush.
+        {"q1_func_illusionary_visblocker", {"func_illusionary_visblocker"}},
+        {"q1_decompiler_test", {}},
+        {"q1_water_subdivision", {}},
+    };
+    for (const auto &[stem, expected] : tests) {
+        for (const bool brushList : {false, true}) {
+            SCOPED_TRACE(fmt::format("{} {}", stem, brushList));
+            const auto [bsp, bspx, prt] = LoadTestmapQ1(
+                stem + ".map", brushList ? std::vector<std::string>{"-wrbrushes"} : std::vector<std::string>{});
+            ASSERT_EQ(bspx.contains("BRUSHLIST"), brushList);
+            const auto name = stem + "-decompile-detail.map";
+            const auto path = fs::path(testmaps_dir) / name;
+            std::ofstream file(path);
+            DecompileBSP(&bsp, {}, file, bspx);
+            file.close();
+
+            std::ifstream input(path);
+            const std::string map(std::istreambuf_iterator<char>(input), {});
+            for (const auto *key : {"func_detail_wall", "func_detail_fence", "func_detail_illusionary",
+                     "func_illusionary_visblocker", "_mirrorinside"}) {
+                EXPECT_EQ(map.find(fmt::format("\"{}\"", key)) != std::string::npos,
+                    std::ranges::find(expected, key) != expected.end())
+                    << key;
+            }
+
+            const auto [rebuilt, entries, portals] = LoadTestmapQ1(name);
+            CheckModelFaces(bsp, rebuilt, 0);
+        }
+    }
+}
+
 TEST(bsputil, decompileBrushListFallback)
 {
     auto [bsp, bspx, prt] = LoadTestmapQ1("q1_decompiler_test.map", {"-wrbrushes"});
@@ -292,6 +387,17 @@ TEST(bsputil, decompileBrushListFallback)
     EXPECT_NE(fromLeaves, decompile(bspx));
     EXPECT_EQ(decompile({}, {.ignoreBrushes = true}), decompile(bspx, {.ignoreBrushes = true}));
     EXPECT_EQ(decompile({}, {.geometryOnly = true}), decompile(bspx, {.geometryOnly = true}));
+
+    // qbsp merges planes that are almost equal, so faces can be slightly off the
+    // brushes they came from. The list still has the exact shape of every brush.
+    const auto fromBrushes = decompile(bspx);
+    const auto planes = bsp.dplanes;
+    for (auto &plane : bsp.dplanes) {
+        plane.normal[(plane.type + 1) % 3] += 0.000008f;
+        plane.dist += 0.01f;
+    }
+    EXPECT_EQ(fromBrushes, decompile(bspx));
+    bsp.dplanes = planes;
 
     // A valid collision model missing one of the floor brushes must not leave a hole.
     auto &bytes = bspx.at("BRUSHLIST");

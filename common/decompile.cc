@@ -39,6 +39,7 @@
 #include <vector>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <tuple>
 
@@ -169,9 +170,26 @@ struct wal_metadata_t
 
 static std::unordered_map<std::string, wal_metadata_t> wals;
 
+// Quake has no detail contents. qbsp leaves traces of these entities in the draw
+// hull, and they must be written as separate entities to survive a recompile.
+struct detail_t
+{
+    std::string_view classname; // empty for ordinary brushes
+    bool mirrorinside = false;
+
+    explicit operator bool() const { return !classname.empty(); }
+    auto operator<=>(const detail_t &other) const = default;
+};
+
+static constexpr std::string_view DETAIL_WALL = "func_detail_wall";
+static constexpr std::string_view DETAIL_FENCE = "func_detail_fence";
+static constexpr std::string_view DETAIL_ILLUSIONARY = "func_detail_illusionary";
+static constexpr std::string_view ILLUSIONARY_VISBLOCKER = "func_illusionary_visblocker";
+
 struct compiled_brush_t
 {
     const dbrush_t *source = nullptr;
+    detail_t detail;
     std::vector<compiled_brush_side_t> sides;
     std::optional<qvec3d> brush_offset;
     contentflags_t contents;
@@ -378,6 +396,18 @@ struct leaf_decompile_task
     const dbrush_t *brush = nullptr;
     const dmodelh2_t *model = nullptr;
     std::optional<int32_t> contents = std::nullopt; // for clipnodes
+    detail_t detail;
+
+    bool illusionary() const
+    {
+        return detail.classname == DETAIL_ILLUSIONARY || detail.classname == ILLUSIONARY_VISBLOCKER;
+    }
+
+    int32_t nativeContents() const
+    {
+        // Illusionary detail is stored as whatever surrounds it.
+        return illusionary() ? CONTENTS_EMPTY : brush ? brush->contents : leaf ? leaf->contents : contents.value();
+    }
 };
 
 /**
@@ -405,8 +435,9 @@ static std::vector<decomp_brush_face_t> BuildDecompFacesOnPlane(
             !Face_TextureNameView(bsp, face).empty()) {
             const int contents = Face_ContentsOrSurfaceFlags(bsp, face);
             const bool liquid = ContentsOrSurfaceFlags_IsTranslucent(bsp, contents) ||
-                                ContentsOrSurfaceFlags_IsTranslucent(bsp, task.leaf->contents);
-            if (liquid && contents != task.leaf->contents) {
+                                ContentsOrSurfaceFlags_IsTranslucent(bsp, task.nativeContents());
+            // Only a vis blocker keeps its own contents when it has a liquid texture.
+            if (liquid && contents != task.nativeContents() && task.detail.classname != ILLUSIONARY_VISBLOCKER) {
                 continue;
             }
         }
@@ -854,9 +885,9 @@ static std::vector<decomp_brush_t> SplitDifferentTexturedPartsOfBrush(const mbsp
  *  - We've arrived at a leaf
  */
 static void DecompileLeaf(const std::vector<decomp_plane_t> &planestack, const mbsp_t *bsp, const mleaf_t *leaf,
-    std::vector<leaf_decompile_task> &result)
+    std::vector<leaf_decompile_task> &result, bool includeEmpty)
 {
-    if (leaf->contents == CONTENTS_EMPTY) {
+    if (leaf->contents == CONTENTS_EMPTY && !includeEmpty) {
         return;
     }
 
@@ -998,9 +1029,8 @@ static std::vector<compiled_brush_t> DecompileLeafTask(const mbsp_t *bsp, const 
         compiled_brush_t brush;
         brush.source = task.brush;
         brush.brush_offset = brush_offset;
-        brush.contents = bsp->loadversion->game->create_contents_from_native(task.brush  ? task.brush->contents
-                                                                             : task.leaf ? task.leaf->contents
-                                                                                         : task.contents.value());
+        brush.contents = bsp->loadversion->game->create_contents_from_native(task.nativeContents());
+        brush.detail = task.detail;
 
         for (auto &finalSide : finalBrush.sides) {
             compiled_brush_side_t &side = brush.sides.emplace_back();
@@ -1052,7 +1082,7 @@ static std::vector<compiled_brush_t> DecompileLeafTask(const mbsp_t *bsp, const 
                     // Missing WAD data can leave a valid rendered surface with no
                     // texture name. Keep its projection and miptex grouping visible.
                     const char *prefix = "missing";
-                    switch (task.leaf->contents) {
+                    switch (task.nativeContents()) {
                         case CONTENTS_SKY: prefix = "skymiss"; break;
                         case CONTENTS_WATER: prefix = "*water"; break;
                         case CONTENTS_LAVA: prefix = "*lava"; break;
@@ -1149,7 +1179,7 @@ decomp_plane_t MakeClipDecompPlane(const mbsp_t *bsp, const bsp2_dclipnode_t *cl
  *  - We're presented with a new plane, `node`
  */
 static void DecompileNode(std::vector<decomp_plane_t> &planestack, const mbsp_t *bsp, const bsp2_dnode_t *node,
-    std::vector<leaf_decompile_task> &result)
+    std::vector<leaf_decompile_task> &result, bool includeEmpty = false)
 {
     auto handleSide = [&](const bool front) {
         planestack.push_back(MakeDecompPlane(bsp, node, front));
@@ -1158,10 +1188,10 @@ static void DecompileNode(std::vector<decomp_plane_t> &planestack, const mbsp_t 
 
         if (child < 0) {
             // it's a leaf on this side
-            DecompileLeaf(planestack, bsp, BSP_GetLeafFromNodeNum(bsp, child), result);
+            DecompileLeaf(planestack, bsp, BSP_GetLeafFromNodeNum(bsp, child), result, includeEmpty);
         } else {
             // it's another node - process it recursively
-            DecompileNode(planestack, bsp, BSP_GetNode(bsp, child), result);
+            DecompileNode(planestack, bsp, BSP_GetNode(bsp, child), result, includeEmpty);
         }
 
         planestack.pop_back();
@@ -1245,6 +1275,396 @@ static std::vector<compiled_brush_t> DecompileBrushTask(const mbsp_t *bsp, const
     }
 }
 
+// Identifies one side of a node. Unlike a leaf number, this
+// distinguishes the solid regions which all share leaf 0.
+static int CellNumber(const mbsp_t *bsp, const bsp2_dnode_t *node, bool front)
+{
+    return static_cast<int>(node - bsp->dnodes.data()) * 2 + (front ? 0 : 1);
+}
+
+static int CellNumber(const mbsp_t *bsp, const leaf_decompile_task &task)
+{
+    // The last plane on the stack always came from the parent node.
+    const auto &plane = task.allPlanes.back();
+    return CellNumber(bsp, plane.node, qv::dot(plane.normal, bsp->dplanes[plane.node->planenum].normal) < 0);
+}
+
+static bool IsSliver(const polylib::winding_t &winding, double width)
+{
+    const auto size = winding.bounds().size();
+    return winding.area() <= std::max({size[0], size[1], size[2]}) * width;
+}
+
+// Push a polygon down one side of a node, and visit the part in each leaf.
+template<typename Visitor>
+static void VisitCells(
+    const mbsp_t *bsp, const bsp2_dnode_t *node, bool front, const polylib::winding_t &winding, Visitor &&visit)
+{
+    const int child = node->children[front ? 0 : 1];
+    if (child < 0) {
+        visit(CellNumber(bsp, node, front), BSP_GetLeafFromNodeNum(bsp, child), winding);
+        return;
+    }
+    const auto *next = BSP_GetNode(bsp, child);
+    const qplane3d plane(bsp->dplanes[next->planenum]);
+    if (std::ranges::all_of(
+            winding, [&](const auto &point) { return std::abs(plane.distance_to(point)) <= DEFAULT_ON_EPSILON; })) {
+        return; // almost coplanar, so qbsp could have put it on either side
+    }
+    const auto parts = winding.clip(plane);
+    for (int i : {0, 1}) {
+        if (parts[i]) {
+            VisitCells(bsp, next, i == 0, *parts[i], visit);
+        }
+    }
+}
+
+static bool LeafSees(const mbsp_t *bsp, const mleaf_t *from, const mleaf_t *to)
+{
+    const auto &bits = bsp->dvis.bits;
+    if (from->visofs < 0 || static_cast<size_t>(from->visofs) >= bits.size()) {
+        return true;
+    }
+    std::vector<uint8_t> pvs(DecompressedVisSize(bsp));
+    DecompressVis(bits.data() + from->visofs, bits.data() + bits.size(), pvs.data(), pvs.data() + pvs.size());
+    return Pvs_LeafVisible(bsp, pvs, to);
+}
+
+struct detail_info_t
+{
+    // Solid leaves, by cell number, and a point inside each one.
+    std::map<int, detail_t> cells;
+    std::vector<std::pair<qvec3d, detail_t>> solids;
+    // Leaves that look empty (or like liquid) but were inside an illusionary brush.
+    std::vector<leaf_decompile_task> illusionary;
+    std::set<const mface_t *> illusionaryFaces;
+};
+
+/**
+ * Finds the detail brushes that Quake's contents can't describe.
+ *
+ *  - Ordinary solid is never in front of a face. It can only be there because the
+ *    face belongs to something which func_detail_wall or func_detail_fence covers.
+ *    Fences also have solid leaves of their own, where other solids share leaf 0.
+ *  - Ordinary open space is never behind a face, unless that face is a liquid
+ *    surface. If it is, the space must be the inside of an illusionary brush.
+ */
+static detail_info_t FindDetail(const mbsp_t *bsp, const dmodelh2_t &model)
+{
+    detail_info_t result;
+    if (&model != &bsp->dmodels.front() || !bsp->loadversion->game->has_shared_solid_leaf || model.headnode[0] < 0) {
+        return result;
+    }
+
+    // Rounding can leave slivers between brushes, and faces that graze them.
+    constexpr double minArea = 1.0;
+    constexpr double minThickness = 0.25;
+    const auto open = [](const mleaf_t *leaf) {
+        return leaf->contents <= CONTENTS_EMPTY && leaf->contents != CONTENTS_SOLID &&
+               leaf->contents >= CONTENTS_LAVA;
+    };
+    // Separate solid leaves are meaningful only if the compiler shares leaf 0.
+    const mleaf_t *solidLeaf = &bsp->dleafs.front();
+    const bool sharesSolid = std::ranges::any_of(
+        bsp->dnodes, [](const auto &node) { return node.children[0] == -1 || node.children[1] == -1; });
+
+    struct boundary_t
+    {
+        double area = 0;
+        const mleaf_t *back = nullptr;
+        const mleaf_t *front = nullptr;
+        bool liquid = false;
+        std::vector<const mface_t *> faces;
+    };
+    std::map<std::pair<int, int>, boundary_t> boundaries; // {back, front}
+    std::map<int, double> wallArea;
+    std::map<int, std::vector<std::pair<int, const mface_t *>>> insideSolid; // {back, face}
+
+    std::vector<leaf_decompile_task> tasks;
+    std::vector<decomp_plane_t> stack;
+    const auto &root = bsp->dnodes.at(model.headnode[0]);
+    const aabb3d bounds(root.mins, root.maxs);
+    AddMapBoundsToStack(stack, bsp, bounds);
+    DecompileNode(stack, bsp, &root, tasks, true);
+
+    std::set<const bsp2_dnode_t *> nodes;
+    for (const auto &task : tasks) {
+        for (const auto &plane : task.allPlanes) {
+            if (plane.node) {
+                nodes.insert(plane.node);
+            }
+        }
+    }
+    for (const auto *node : nodes) {
+        const qplane3d nodePlane(bsp->dplanes[node->planenum]);
+        for (int i = 0; i < node->numfaces; ++i) {
+            const auto *face = BSP_GetFace(bsp, static_cast<int>(node->firstface) + i);
+            const auto winding = polylib::winding_t::from_face(bsp, face);
+            if (winding.size() < 3 || winding.area() < minArea) {
+                continue;
+            }
+            const bool forward = qv::dot(Face_Normal(bsp, face), nodePlane.normal) > 0;
+            const auto name = Face_TextureNameView(bsp, face);
+            const auto *texinfo = Face_Texinfo(bsp, face);
+            const bool liquid = name.empty() ? texinfo && (texinfo->flags.native_q1 & TEX_SPECIAL)
+                                             : Face_IsTranslucent(bsp, face);
+
+            VisitCells(bsp, node, forward, winding, [&](int front, const mleaf_t *frontLeaf, const auto &part) {
+                if (!open(frontLeaf) && frontLeaf->contents != CONTENTS_SOLID) {
+                    return;
+                }
+                VisitCells(bsp, node, !forward, part, [&](int back, const mleaf_t *backLeaf, const auto &piece) {
+                    const double area = piece.area();
+                    if (IsSliver(piece, minThickness)) {
+                        return;
+                    }
+                    if (frontLeaf->contents == CONTENTS_SOLID) {
+                        // Leaf 0 may touch a liquid's inside faces
+                        // and numerical slivers, but not a solid texture.
+                        if (!liquid) {
+                            wallArea[front] += area;
+                            if (open(backLeaf)) {
+                                insideSolid[front].emplace_back(back, face);
+                            }
+                        }
+                    } else if (open(backLeaf) && (!liquid || frontLeaf->contents == backLeaf->contents)) {
+                        auto &boundary = boundaries[{back, front}];
+                        boundary.area += area;
+                        boundary.back = backLeaf;
+                        boundary.front = frontLeaf;
+                        boundary.liquid |= liquid;
+                        boundary.faces.push_back(face);
+                    }
+                });
+            });
+        }
+    }
+    std::erase_if(boundaries, [](const auto &entry) { return entry.second.area < minArea; });
+
+    const auto buildCell = [&](const leaf_decompile_task &task) {
+        auto planes = task.allPlanes;
+        std::vector<decomp_brush_side_t> sides;
+        if (ReduceLeafPlanes(planes)) {
+            for (const auto &plane : planes) {
+                sides.emplace_back(std::vector<decomp_brush_face_t>{}, plane);
+            }
+        }
+        decomp_brush_t brush(std::move(sides));
+        if (!BuildLeafWindings(brush, bounds.grow(DEFAULT_ON_EPSILON))) {
+            brush.sides.clear();
+        }
+        return brush;
+    };
+    const auto volume = [&](const decomp_brush_t &brush, const qvec3d &middle) {
+        double sum = 0, largest = 0;
+        for (const auto &side : brush.sides) {
+            const double area = side.winding.area();
+            sum -= area * side.plane.distance_to(middle) / 3;
+            largest = std::max(largest, area);
+        }
+        return sum < largest * minThickness ? 0 : sum;
+    };
+    const auto center = [](const decomp_brush_t &brush) {
+        qvec3d sum{};
+        for (const auto &side : brush.sides) {
+            sum += side.winding.center();
+        }
+        return sum / static_cast<double>(brush.sides.size());
+    };
+
+    std::map<int, qvec3d> centers;
+    for (const auto &task : tasks) {
+        if (task.leaf->contents != CONTENTS_SOLID) {
+            continue;
+        }
+        const int cell = CellNumber(bsp, task);
+        const auto covered = wallArea.find(cell);
+        std::string_view classname;
+        if (sharesSolid && task.leaf != solidLeaf) {
+            classname = DETAIL_FENCE;
+        } else if (sharesSolid && covered != wallArea.end() && covered->second >= minArea) {
+            classname = DETAIL_WALL;
+        } else {
+            continue;
+        }
+        const auto brush = buildCell(task);
+        if (!brush.sides.empty() && volume(brush, center(brush)) > 0) {
+            result.cells.emplace(cell, detail_t{classname});
+            centers.emplace(cell, center(brush));
+        }
+    }
+    // A face that looks into solid from the open is on the inside of that
+    // solid, or else on the outside of something illusionary next to it.
+    const auto finishSolids = [&](const auto &detailOf) {
+        for (auto &[cell, detail] : result.cells) {
+            for (const auto &[back, face] : insideSolid[cell]) {
+                if (detailOf(back)) {
+                    result.illusionaryFaces.insert(face);
+                } else {
+                    detail.mirrorinside = true;
+                }
+            }
+            result.solids.emplace_back(centers.at(cell), detail);
+        }
+    };
+    if (boundaries.empty()) {
+        finishSolids([](int) { return detail_t{}; });
+        return result;
+    }
+
+    // Join open leaves where nothing is drawn between them. The
+    // interior of each illusionary brush becomes an isolated region.
+    std::map<int, int> parents;
+    std::map<int, double> volumes;
+    const auto find = [&](int cell) {
+        while (parents.at(cell) != cell) {
+            cell = parents[cell] = parents.at(parents.at(cell));
+        }
+        return cell;
+    };
+    std::erase_if(tasks, [&](const auto &task) { return !open(task.leaf); });
+    for (const auto &task : tasks) {
+        parents.emplace(CellNumber(bsp, task), CellNumber(bsp, task));
+    }
+    std::vector<std::map<int, double>> portals(tasks.size());
+    std::vector<double> cellVolumes(tasks.size());
+    tbb::parallel_for(static_cast<size_t>(0), tasks.size(), [&](size_t i) {
+        const auto &task = tasks[i];
+        const auto brush = buildCell(task);
+        if (brush.sides.empty()) {
+            return;
+        }
+        cellVolumes[i] = volume(brush, center(brush));
+        for (const auto &side : brush.sides) {
+            // Look at each portal once, from its front side.
+            const auto *node = side.plane.node;
+            if (node && qv::dot(side.plane.normal, qvec3d(bsp->dplanes[node->planenum].normal)) < 0) {
+                VisitCells(bsp, node, false, side.winding, [&](int cell, const mleaf_t *leaf, const auto &part) {
+                    if (leaf->contents == task.leaf->contents) {
+                        portals[i][cell] += part.area();
+                    }
+                });
+            }
+        }
+    });
+    const auto drawnArea = [&](int back, int front) {
+        const auto it = boundaries.find({back, front});
+        return it == boundaries.end() ? 0.0 : it->second.area;
+    };
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        const int front = CellNumber(bsp, tasks[i]);
+        for (const auto &[back, area] : portals[i]) {
+            const double drawn = std::max(drawnArea(back, front), drawnArea(front, back));
+            if (area >= minArea && drawn < area / 2) {
+                parents[find(back)] = find(front);
+            }
+        }
+    }
+    std::set<int> slivers;
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        const int cell = CellNumber(bsp, tasks[i]);
+        volumes[find(cell)] += cellVolumes[i];
+        if (!cellVolumes[i]) {
+            slivers.insert(cell);
+        }
+    }
+    std::erase_if(boundaries, [&](const auto &entry) {
+        return slivers.contains(entry.first.first) || slivers.contains(entry.first.second);
+    });
+
+    // A side with a skip texture leaves no faces, so the brush runs into its
+    // surroundings. The whole region is a brush only if it never touches itself.
+    std::set<int> inside, leaks;
+    std::map<int, std::set<int>> mirrors;
+    for (const auto &[pair, boundary] : boundaries) {
+        const int back = find(pair.first), front = find(pair.second);
+        if (back == front) {
+            leaks.insert(back);
+        } else if (boundaries.contains({pair.second, pair.first})) {
+            mirrors[back].insert(front);
+        } else if (volumes[back] > volumes[front]) {
+            leaks.insert(back);
+        } else {
+            inside.insert(back);
+        }
+    }
+    std::erase_if(inside, [&](int region) { return leaks.contains(region); });
+
+    // Mirrored faces don't say which side the brush is on. Start in the largest open
+    // region. Each neighbor is a brush, and anything larger beyond that is open again.
+    std::vector<int> order;
+    for (const auto &[region, neighbors] : mirrors) {
+        order.push_back(region);
+    }
+    std::ranges::stable_sort(order, std::ranges::greater{}, [&](int region) { return volumes[region]; });
+    std::set<int> visited;
+    for (int start : order) {
+        std::vector<int> pending;
+        if (visited.insert(start).second) {
+            pending.push_back(start);
+        }
+        while (!pending.empty()) {
+            const int region = pending.back();
+            pending.pop_back();
+            for (int next : mirrors[region]) {
+                if (visited.insert(next).second) {
+                    if (!leaks.contains(next) && (!inside.contains(region) || volumes[next] <= volumes[region])) {
+                        inside.insert(next);
+                    }
+                    pending.push_back(next);
+                }
+            }
+        }
+    }
+
+    std::map<int, detail_t> regions, cells;
+    for (const auto &[pair, boundary] : boundaries) {
+        const int back = find(pair.first);
+        const bool mirrored = boundaries.contains({pair.second, pair.first});
+        const bool enclosed = inside.contains(back);
+        if (!enclosed && mirrored) {
+            continue;
+        }
+        // Without a mirrored face, the leaf behind this one must be inside
+        // the brush, even if the rest of its region is not.
+        auto &detail = enclosed ? regions[back] : cells[pair.first];
+        if (detail.classname.empty()) {
+            detail.classname = DETAIL_ILLUSIONARY;
+        }
+        detail.mirrorinside |= mirrored;
+        // A liquid texture would have changed the contents of any other brush. Detail
+        // never blocks vis, so adjacent leaves would see each other.
+        if (boundary.liquid || (mirrored && !LeafSees(bsp, boundary.back, boundary.front))) {
+            detail.classname = ILLUSIONARY_VISBLOCKER;
+        }
+    }
+    const auto detailOf = [&](int cell) {
+        const auto region = regions.find(find(cell));
+        if (region != regions.end()) {
+            return region->second;
+        }
+        const auto it = cells.find(cell);
+        return it == cells.end() ? detail_t{} : it->second;
+    };
+    for (const auto &[pair, boundary] : boundaries) {
+        if (detailOf(pair.first) || detailOf(pair.second)) {
+            result.illusionaryFaces.insert(boundary.faces.begin(), boundary.faces.end());
+        }
+    }
+    finishSolids(detailOf);
+    for (auto &task : tasks) {
+        if (auto detail = detailOf(CellNumber(bsp, task))) {
+            if (detail.classname == ILLUSIONARY_VISBLOCKER) {
+                detail.mirrorinside = false; // always two-sided
+            }
+            task.detail = detail;
+            task.model = &model;
+            result.illusionary.push_back(std::move(task));
+        }
+    }
+    return result;
+}
+
 static decomp_brush_t BuildBrushListGeometry(const mbsp_t *bsp, const bspxbrushes_perbrush &src)
 {
     // Axial planes are implicit. Clipping removes any box planes that only touch
@@ -1270,121 +1690,6 @@ static decomp_brush_t BuildBrushListGeometry(const mbsp_t *bsp, const bspxbrushe
     }
 
     return BuildBrushFromPlanes(bsp, {}, planes);
-}
-
-// BRUSHLIST stores collision geometry but no texture references. Index the model's rendered
-// faces by signed plane distance, then measure actual overlap to distinguish coplanar brushes.
-static std::vector<compiled_brush_t> DecompileBrushList(const mbsp_t *bsp, const bspxbrushes_permodel &source,
-    const std::optional<qvec3d> &brush_offset)
-{
-    const auto &model = bsp->dmodels.at(source.modelnum);
-    struct candidate_t
-    {
-        const mface_t *face;
-        qplane3d plane;
-        polylib::winding_t winding;
-        aabb3d bounds;
-        double covered = 0;
-    };
-    std::multimap<double, candidate_t> faces;
-    for (int i = 0; i < model.numfaces; ++i) {
-        const auto *face = BSP_GetFace(bsp, model.firstface + i);
-        const qplane3d plane(Face_Plane(bsp, face));
-        auto winding = polylib::winding_t::from_face(bsp, face);
-        const auto bounds = winding.bounds();
-        faces.emplace(plane.dist, candidate_t{face, plane, std::move(winding), bounds});
-    }
-
-    std::vector<compiled_brush_t> result;
-    result.reserve(source.brushes.size());
-    std::set<int64_t> matchedPlanes;
-    for (const auto &src : source.brushes) {
-        const bool clip = src.contents == BSPXBRUSHES_CONTENTS_CLIP;
-        if (!clip && (src.contents < CONTENTS_SKY || src.contents > CONTENTS_SOLID)) {
-            return {};
-        }
-
-        auto geometry = BuildBrushListGeometry(bsp, src);
-        if (geometry.sides.size() < 4) {
-            return {};
-        }
-        auto &brush = result.emplace_back();
-        brush.brush_offset = brush_offset;
-        brush.contents = clip ? contentflags_t::make(EWT_INVISCONTENTS_PLAYERCLIP)
-                              : bsp->loadversion->game->create_contents_from_native(src.contents);
-        for (auto &side : geometry.sides) {
-            auto &out = brush.sides.emplace_back();
-            out.plane = side.plane;
-            out.winding = std::move(side.winding);
-            out.valve = out.plane.normal;
-            if (clip) {
-                out.texture_name = "clip";
-                continue;
-            }
-
-            std::map<int, double> areas;
-            double bestArea = 0;
-            const auto end = faces.upper_bound(out.plane.dist + DIST_EPSILON);
-            for (auto it = faces.lower_bound(out.plane.dist - DIST_EPSILON); it != end; ++it) {
-                auto &candidate = it->second;
-                if (!qv::epsilonEqual(candidate.plane, out.plane) ||
-                    src.bounds.disjoint(candidate.bounds, DEFAULT_ON_EPSILON)) {
-                    continue;
-                }
-
-                auto overlap = std::make_optional(candidate.winding.clone());
-                for (const auto &other : geometry.sides) {
-                    if (&other != &side) {
-                        overlap = overlap->clip_back(other.plane, DIST_EPSILON);
-                        if (!overlap) {
-                            break;
-                        }
-                    }
-                }
-                if (!overlap) {
-                    continue;
-                }
-
-                // A single surface can be subdivided into many BSP faces.
-                const double area = overlap->area();
-                candidate.covered += area;
-                const auto *face = candidate.face;
-                if (area > 0) {
-                    matchedPlanes.insert(face->planenum);
-                }
-                const double total = areas[face->texinfo] += area;
-                if (total > bestArea && !Face_TextureNameView(bsp, face).empty()) {
-                    bestArea = total;
-                    out.texture_name = Face_TextureName(bsp, face);
-                    out.valve = Face_Texinfo(bsp, face)->vecs;
-                }
-            }
-            if (out.texture_name.empty()) {
-                DefaultSkipSide(out, bsp);
-            }
-        }
-    }
-
-    // Non-colliding detail can be absent from BRUSHLIST. Require every render
-    // plane to be represented, allowing small clipping errors across subdivisions
-    // and the duplicate inward faces that qbsp emits on liquids.
-    double totalArea = 0;
-    double missingArea = 0;
-    for (const auto &[dist, candidate] : faces) {
-        const double area = candidate.winding.area();
-        if (area > ZERO_TRI_AREA_EPSILON && !matchedPlanes.contains(candidate.face->planenum)) {
-            return {};
-        }
-        if (!Face_TextureNameView(bsp, candidate.face).starts_with('*')) {
-            totalArea += area;
-            missingArea += std::max(0.0, area - candidate.covered);
-        }
-    }
-    constexpr double maxMissingFraction = 0.0001;
-    if (missingArea > totalArea * maxMissingFraction) {
-        return {};
-    }
-    return result;
 }
 
 // Remove a partition only if every other half-space of each brush contains
@@ -1416,13 +1721,14 @@ static bool CanJoinLeafBrushes(const compiled_brush_t &a, const compiled_brush_t
 
 static bool JoinLeafBrushes(compiled_brush_t &a, const compiled_brush_t &b, const qplane3d &seam, const aabb3d &bounds)
 {
-    if (a.contents != b.contents || !CanJoinLeafBrushes(a, b, seam) || !CanJoinLeafBrushes(b, a, -seam)) {
+    if (a.contents != b.contents || a.detail != b.detail || !CanJoinLeafBrushes(a, b, seam) || !CanJoinLeafBrushes(b, a, -seam)) {
         return false;
     }
 
     // Keep the textured side when the other half of the plane was hidden.
     compiled_brush_t combined;
     combined.contents = a.contents;
+    combined.detail = a.detail;
     combined.brush_offset = a.brush_offset;
     for (const auto *brush : {&std::as_const(a), &b}) {
         for (const auto &side : brush->sides) {
@@ -1489,6 +1795,183 @@ static void MergeLeafBrushes(std::vector<compiled_brush_t> &brushes, const aabb3
         }
         std::erase_if(brushes, [](const auto &brush) { return brush.sides.empty(); });
     } while (changed);
+}
+
+// BRUSHLIST stores collision geometry but no texture references. Index the model's rendered
+// faces by signed plane distance, then measure actual overlap to distinguish coplanar brushes.
+static std::vector<compiled_brush_t> DecompileBrushList(const mbsp_t *bsp, const decomp_options &options,
+    const bspxbrushes_permodel &source, const std::optional<qvec3d> &brush_offset)
+{
+    const auto &model = bsp->dmodels.at(source.modelnum);
+    struct candidate_t
+    {
+        const mface_t *face;
+        qplane3d plane;
+        polylib::winding_t winding;
+        aabb3d bounds;
+        double covered = 0;
+    };
+    std::multimap<double, candidate_t> faces;
+    for (int i = 0; i < model.numfaces; ++i) {
+        const auto *face = BSP_GetFace(bsp, model.firstface + i);
+        const qplane3d plane(Face_Plane(bsp, face));
+        auto winding = polylib::winding_t::from_face(bsp, face);
+        const auto bounds = winding.bounds();
+        faces.emplace(plane.dist, candidate_t{face, plane, std::move(winding), bounds});
+    }
+
+    auto detail = FindDetail(bsp, model);
+    std::vector<compiled_brush_t> result;
+    result.reserve(source.brushes.size());
+    std::set<int64_t> matchedPlanes;
+    for (const auto &src : source.brushes) {
+        const bool clip = src.contents == BSPXBRUSHES_CONTENTS_CLIP;
+        if (!clip && (src.contents < CONTENTS_SKY || src.contents > CONTENTS_SOLID)) {
+            return {};
+        }
+
+        auto geometry = BuildBrushListGeometry(bsp, src);
+        if (geometry.sides.size() < 4) {
+            return {};
+        }
+        auto &brush = result.emplace_back();
+        brush.brush_offset = brush_offset;
+        brush.contents = clip ? contentflags_t::make(EWT_INVISCONTENTS_PLAYERCLIP)
+                              : bsp->loadversion->game->create_contents_from_native(src.contents);
+        if (src.contents == CONTENTS_SOLID) {
+            // Structural solid replaces any detail it overlaps, so a single
+            // detail leaf identifies the whole brush.
+            const auto match = std::ranges::find_if(detail.solids, [&](const auto &solid) {
+                return std::ranges::all_of(
+                    geometry.sides, [&](const auto &side) { return side.plane.distance_to(solid.first) < 0; });
+            });
+            if (match != detail.solids.end()) {
+                brush.detail = match->second;
+            }
+        }
+        for (auto &side : geometry.sides) {
+            auto &out = brush.sides.emplace_back();
+            out.plane = side.plane;
+            out.winding = std::move(side.winding);
+            out.valve = out.plane.normal;
+            if (clip) {
+                out.texture_name = "clip";
+                continue;
+            }
+
+            // qbsp merges planes that are almost equal, so a face can be stored with the
+            // plane of another brush. Compare points, as a slight tilt changes the distance.
+            const auto onSide = [&](const candidate_t &candidate) {
+                return std::abs(qv::dot(candidate.plane.normal, out.plane.normal)) > 0.9999 &&
+                       !src.bounds.disjoint(candidate.bounds, DEFAULT_ON_EPSILON) &&
+                       std::ranges::all_of(candidate.winding, [&](const auto &point) {
+                           return std::abs(out.plane.distance_to(point)) <= DEFAULT_ON_EPSILON;
+                       });
+            };
+            const auto overlapArea = [&](const candidate_t &candidate) {
+                auto overlap = std::make_optional(candidate.winding.clone());
+                for (const auto &other : geometry.sides) {
+                    if (&other != &side) {
+                        overlap = overlap->clip_back(other.plane, DIST_EPSILON);
+                        if (!overlap) {
+                            return 0.0;
+                        }
+                    }
+                }
+                return overlap->area();
+            };
+            if (&model != &bsp->dmodels.front() || brush.detail.mirrorinside) {
+                // The inside faces only repeat what is on the outside.
+                const auto end = faces.upper_bound(1 - out.plane.dist);
+                for (auto it = faces.lower_bound(-1 - out.plane.dist); it != end; ++it) {
+                    auto &candidate = it->second;
+                    if (qv::dot(candidate.plane.normal, out.plane.normal) < 0 && onSide(candidate)) {
+                        const double area = overlapArea(candidate);
+                        candidate.covered += area;
+                        if (area > 0) {
+                            matchedPlanes.insert(candidate.face->planenum);
+                        }
+                    }
+                }
+            }
+
+            std::map<int, double> areas;
+            double bestArea = 0;
+            const auto end = faces.upper_bound(out.plane.dist + 1);
+            for (auto it = faces.lower_bound(out.plane.dist - 1); it != end; ++it) {
+                auto &candidate = it->second;
+                if (qv::dot(candidate.plane.normal, out.plane.normal) < 0 || !onSide(candidate)) {
+                    continue;
+                }
+                // Overlapping brushes can share a plane. The wrong
+                // kind of texture would change this brush's contents.
+                const int contents = Face_ContentsOrSurfaceFlags(bsp, candidate.face);
+                if (&model == &bsp->dmodels.front() && contents != src.contents &&
+                    !Face_TextureNameView(bsp, candidate.face).empty() &&
+                    (ContentsOrSurfaceFlags_IsTranslucent(bsp, contents) ||
+                        ContentsOrSurfaceFlags_IsTranslucent(bsp, src.contents))) {
+                    continue;
+                }
+
+                // A single surface can be subdivided into many BSP faces.
+                const double area = overlapArea(candidate);
+                if (!area) {
+                    continue;
+                }
+                candidate.covered += area;
+                const auto *face = candidate.face;
+                if (area > 0) {
+                    matchedPlanes.insert(face->planenum);
+                }
+                const double total = areas[face->texinfo] += area;
+                if (total > bestArea && !Face_TextureNameView(bsp, face).empty()) {
+                    bestArea = total;
+                    out.texture_name = Face_TextureName(bsp, face);
+                    out.valve = Face_Texinfo(bsp, face)->vecs;
+                }
+            }
+            if (out.texture_name.empty()) {
+                DefaultSkipSide(out, bsp);
+            }
+        }
+    }
+
+    // Illusionary detail is absent from BRUSHLIST and comes from the leaves below.
+    // Require every other render plane to be represented, allowing small clipping errors across subdivisions
+    // and the duplicate inward faces that qbsp emits on liquids.
+    double totalArea = 0;
+    double missingArea = 0;
+    for (const auto &[dist, candidate] : faces) {
+        if (detail.illusionaryFaces.contains(candidate.face)) {
+            continue;
+        }
+        const double area = candidate.winding.area();
+        if (IsSliver(candidate.winding, DEFAULT_ON_EPSILON)) {
+            continue; // a sliver between brushes that don't quite meet
+        }
+        if (!matchedPlanes.contains(candidate.face->planenum)) {
+            return {};
+        }
+        if (!Face_TextureNameView(bsp, candidate.face).starts_with('*')) {
+            totalArea += area;
+            missingArea += std::max(0.0, area - candidate.covered);
+        }
+    }
+    constexpr double maxMissingFraction = 0.0001;
+    if (missingArea > totalArea * maxMissingFraction) {
+        return {};
+    }
+
+    if (!detail.illusionary.empty()) {
+        std::vector<compiled_brush_t> leaves;
+        for (auto &task : detail.illusionary) {
+            std::ranges::move(DecompileLeafTask(bsp, options, task, brush_offset), std::back_inserter(leaves));
+        }
+        const auto &root = bsp->dnodes.at(model.headnode[0]);
+        MergeLeafBrushes(leaves, aabb3d(root.mins, root.maxs).grow(DEFAULT_ON_EPSILON));
+        std::ranges::move(leaves, std::back_inserter(result));
+    }
+    return result;
 }
 
 static aabb3d ModelBrushBounds(const mbsp_t *bsp, const dmodelh2_t &model)
@@ -1583,80 +2066,604 @@ static bool UsableClipBox(const aabb3d &box)
     return std::min({size[0], size[1], size[2]}) > DEFAULT_ON_EPSILON;
 }
 
-// Subtract the overlap as up to six disjoint slabs. Drop numerical slivers
-// and abandon a query if complex geometry would fragment it excessively.
-static bool SubtractBox(std::vector<aabb3d> &parts, const aabb3d &cut)
+struct clip_side_t
 {
-    constexpr size_t maxFragments = 256;
-    auto append = [&](const aabb3d &box) {
-        if (UsableClipBox(box)) {
-            parts.push_back(box);
+    qplane3d plane;
+    polylib::winding_t winding;
+};
+
+// A convex solid. Unlike a list of planes, this can be cut without rebuilding every side.
+struct clip_volume_t
+{
+    std::vector<clip_side_t> sides;
+    aabb3d bounds;
+
+    clip_volume_t clone() const
+    {
+        clip_volume_t copy;
+        copy.bounds = bounds;
+        copy.sides.reserve(sides.size());
+        for (const auto &side : sides) {
+            copy.sides.push_back({side.plane, side.winding.clone()});
         }
-    };
-    for (size_t i = parts.size(); i-- > 0;) {
-        auto box = parts[i];
-        if (box.disjoint_or_touching(cut)) {
-            continue;
-        }
-        parts[i] = parts.back();
-        parts.pop_back();
-        for (int axis = 0; axis < 3; ++axis) {
-            if (box.mins()[axis] < cut.mins()[axis]) {
-                auto slab = box;
-                slab[1][axis] = box[0][axis] = cut.mins()[axis];
-                append(slab);
-            }
-            if (box.maxs()[axis] > cut.maxs()[axis]) {
-                auto slab = box;
-                slab[0][axis] = box[1][axis] = cut.maxs()[axis];
-                append(slab);
-            }
-        }
-        if (parts.size() > maxFragments) {
-            return false;
-        }
+        return copy;
     }
-    return !parts.empty();
+
+    // How far the solid reaches in a direction.
+    double extent(const qvec3d &normal) const
+    {
+        double result = -std::numeric_limits<double>::infinity();
+        for (const auto &side : sides) {
+            for (const auto &point : side.winding) {
+                result = std::max(result, qv::dot(normal, point));
+            }
+        }
+        return result;
+    }
+
+    qvec3d center() const
+    {
+        qvec3d sum{};
+        for (const auto &side : sides) {
+            sum += side.winding.center();
+        }
+        return sum / static_cast<double>(sides.size());
+    }
+
+    // Volume, or zero if this is only a numerical sliver.
+    double volume(double minThickness = DEFAULT_ON_EPSILON) const
+    {
+        const auto middle = center();
+        double sum = 0, largest = 0;
+        for (const auto &side : sides) {
+            const double area = side.winding.area();
+            sum -= area * side.plane.distance_to(middle) / 3;
+            largest = std::max(largest, area);
+        }
+        return sum < largest * minThickness ? 0 : sum;
+    }
+};
+
+static clip_volume_t ClipVolumeFromBox(const aabb3d &box)
+{
+    clip_volume_t result;
+    result.bounds = box;
+    const auto planes = aabb_planes(box);
+    for (const auto &plane : planes) {
+        auto winding = std::make_optional(polylib::winding_t::from_plane(plane, 10e6));
+        for (const auto &other : planes) {
+            if (&other != &plane) {
+                winding = winding->clip_back(other, 0);
+            }
+        }
+        result.sides.push_back({plane, std::move(*winding)});
+    }
+    return result;
 }
 
-// Find collision that cannot be explained by expanding the visible solids
-// or by any of the clip brushes already recovered for this model.
-static std::vector<aabb3d> UnexplainedCollision(const mbsp_t *bsp, const dmodelh2_t &model,
-    const aabb3d &region, const aabb3d &hull, const std::vector<aabb3d> &clips)
+constexpr double CLIP_EPSILON = 0.01;
+
+// Keep the part of the solid behind an outward-facing plane.
+static std::optional<clip_volume_t> CutVolume(const clip_volume_t &source, const qplane3d &plane)
 {
-    std::vector<aabb3d> parts{region};
-    if (model.headnode[0] >= 0 && !VisitHullRegions(bsp, bsp->dnodes, model.headnode[0], BrushFootprint(region, hull),
-            [&](int node, const aabb3d &box) {
-                const int contents = BSP_GetLeafFromNodeNum(bsp, node)->contents;
-                return (contents != CONTENTS_SOLID && contents != CONTENTS_SKY) ||
-                       SubtractBox(parts, ExpandForHull(box, hull));
-            })) {
+    if (-source.extent(-plane.normal) >= plane.dist - CLIP_EPSILON) {
         return {};
     }
-    for (const auto &clip : clips) {
-        if (!SubtractBox(parts, ExpandForHull(clip, hull))) {
-            return {};
+    if (source.extent(plane.normal) <= plane.dist + CLIP_EPSILON) {
+        return source.clone();
+    }
+
+    clip_volume_t result;
+    auto cap = std::make_optional(polylib::winding_t::from_plane(plane, 10e6));
+    for (const auto &side : source.sides) {
+        if (cap) {
+            cap = cap->clip_back(side.plane, 0);
+        }
+        if (auto winding = side.winding.clone().clip_back(plane, CLIP_EPSILON)) {
+            if (winding->size() >= 3) {
+                result.sides.push_back({side.plane, std::move(*winding)});
+            }
         }
     }
-    return parts;
+    if (cap && cap->size() >= 3) {
+        result.sides.push_back({plane, std::move(*cap)});
+    }
+    if (result.sides.size() < 4) {
+        return {};
+    }
+    for (const auto &side : result.sides) {
+        result.bounds += side.winding.bounds();
+    }
+    return result;
 }
 
-// Remove every location where the new brush would obstruct an open
-// clip leaf, including gaps inside the proposed box and in other hulls.
-static std::vector<aabb3d> ClipToSolidHulls(const mbsp_t *bsp, const dmodelh2_t &model, const aabb3d &seed)
+// How far qbsp moves a plane when it expands a brush for this hull.
+static double HullExtent(const aabb3d &hull, const qvec3d &normal)
 {
-    const auto hulls = bsp->loadversion->game->get_hull_sizes();
-    std::vector<aabb3d> parts{seed};
-    for (size_t h = 1; h < hulls.size(); ++h) {
-        if (!VisitHullRegions(bsp, bsp->dclipnodes, model.headnode[h], ExpandForHull(seed, hulls[h]),
-                [&](int contents, const aabb3d &box) {
-                    return contents == CONTENTS_SOLID || SubtractBox(parts, BrushFootprint(box, hulls[h]));
-                })) {
-            return {};
+    double result = 0;
+    for (int i = 0; i < 3; ++i) {
+        result += normal[i] * (normal[i] > 0 ? hull.maxs()[i] : hull.mins()[i]);
+    }
+    return result;
+}
+
+// Expand a brush like qbsp does, including the bevels along sloped edges.
+static std::optional<clip_volume_t> ExpandVolume(const clip_volume_t &brush, const aabb3d &hull)
+{
+    std::vector<qvec3d> normals;
+    const auto add = [&](qvec3d normal) {
+        for (int sign : {-1, 1}) {
+            const auto facing = normal * sign;
+            if (std::ranges::none_of(
+                    normals, [&](const auto &other) { return qv::epsilonEqual(other, facing, ANGLEEPSILON); })) {
+                normals.push_back(facing);
+            }
+        }
+    };
+    std::optional<clip_volume_t> result = ClipVolumeFromBox(ExpandForHull(brush.bounds, hull));
+    for (int i = 0; i < 3; ++i) {
+        qvec3d axis{};
+        axis[i] = 1;
+        add(axis);
+    }
+    const size_t axial = normals.size();
+    for (const auto &side : brush.sides) {
+        if (std::ranges::none_of(normals,
+                [&](const auto &other) { return qv::epsilonEqual(other, side.plane.normal, ANGLEEPSILON); })) {
+            normals.push_back(side.plane.normal);
         }
     }
-    return parts;
+    if (normals.size() == axial) {
+        return result; // a box has no bevels
+    }
+    for (const auto &side : brush.sides) {
+        for (size_t i = 0; i < side.winding.size(); ++i) {
+            const auto edge = qv::normalize(side.winding[(i + 1) % side.winding.size()] - side.winding[i]);
+            for (int j = 0; j < 3; ++j) {
+                qvec3d axis{};
+                axis[j] = 1;
+                auto normal = qv::cross(axis, edge);
+                if (qv::normalizeInPlace(normal) > ANGLEEPSILON) {
+                    add(normal);
+                }
+            }
+        }
+    }
+    for (size_t i = axial; i < normals.size() && result; ++i) {
+        result = CutVolume(*result, {normals[i], brush.extent(normals[i]) + HullExtent(hull, normals[i])});
+    }
+    return result;
 }
+
+// Visit the leaves of a clipping hull that a solid touches. The
+// path has every plane passed on the way, facing out of the leaf.
+template<typename Visitor>
+static bool VisitClipLeaves(const mbsp_t *bsp, int node, const clip_volume_t &volume, std::vector<qplane3d> &path,
+    Visitor &&visit, size_t depth = 0)
+{
+    if (node < 0) {
+        return visit(node, volume, path);
+    }
+    if (static_cast<size_t>(node) >= bsp->dclipnodes.size() || depth > bsp->dclipnodes.size()) {
+        return false;
+    }
+    const auto &split = bsp->dclipnodes[node];
+    if (static_cast<size_t>(split.planenum) >= bsp->dplanes.size()) {
+        return false;
+    }
+    qplane3d plane(bsp->dplanes[split.planenum]);
+    const double length = qv::normalizeInPlace(plane.normal);
+    if (!std::isfinite(length) || !length || !std::isfinite(plane.dist)) {
+        return false;
+    }
+    plane.dist /= length;
+    for (int i : {0, 1}) {
+        const auto outward = i ? plane : -plane;
+        if (const auto part = CutVolume(volume, outward)) {
+            path.push_back(outward);
+            const bool proceed = VisitClipLeaves(bsp, split.children[i], *part, path, visit, depth + 1);
+            path.pop_back();
+            if (!proceed) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Collision that the other brushes don't account for.
+struct clip_fragment_t
+{
+    size_t hull;
+    clip_volume_t volume;
+    std::vector<qplane3d> path;
+};
+
+struct clip_brush_t
+{
+    clip_volume_t volume;
+    std::vector<const clip_fragment_t *> fragments;
+};
+
+/**
+ * Recovers the brushes that exist only in the clipping hulls.
+ *
+ * The hulls contain every solid brush, expanded by a known amount that depends
+ * only on the direction of each plane. So a plane of the original brush can be
+ * found by moving a plane from the hull back by that amount. The planes of a
+ * clip brush are the ones that separate it from the open leaves around it, and
+ * it has to stay out of the open leaves of every hull.
+ */
+class clip_recovery_t
+{
+    const mbsp_t *bsp;
+    const dmodelh2_t &model;
+    aabb3d bounds;
+    std::span<const aabb3d> hulls;
+
+    // Give up on collision that is too complex, and ignore pieces thinner than this.
+    static constexpr size_t maxFragments = 512;
+    static constexpr size_t maxCuts = 64;
+    static constexpr double minThickness = 0.5;
+
+    // Remove the part covered by an expanded brush. The rest is convex pieces.
+    static void subtract(std::vector<clip_volume_t> &parts, const clip_volume_t &brush)
+    {
+        std::vector<clip_volume_t> result;
+        for (auto &part : parts) {
+            if (part.bounds.disjoint_or_touching(brush.bounds)) {
+                result.push_back(std::move(part));
+                continue;
+            }
+            std::vector<clip_volume_t> outside;
+            std::optional<clip_volume_t> inside = part.clone();
+            for (const auto &side : brush.sides) {
+                if (auto piece = CutVolume(*inside, -side.plane); piece && piece->volume() > 0) {
+                    outside.push_back(std::move(*piece));
+                }
+                inside = CutVolume(*inside, side.plane);
+                if (!inside) {
+                    break;
+                }
+            }
+            if (!inside || !(inside->volume() > 0)) {
+                result.push_back(std::move(part)); // only the bounds overlap
+            } else {
+                std::ranges::move(outside, std::back_inserter(result));
+            }
+        }
+        parts = std::move(result);
+    }
+
+    bool covers(const clip_volume_t &brush, const clip_fragment_t &fragment) const
+    {
+        const auto expanded = ExpandVolume(brush, hulls[fragment.hull]);
+        return expanded && std::ranges::all_of(expanded->sides, [&](const auto &side) {
+            return fragment.volume.extent(side.plane.normal) <= side.plane.dist + DEFAULT_ON_EPSILON;
+        });
+    }
+
+    // The brush can only reach this far and still be responsible for the fragment.
+    aabb3d reach(const std::vector<const clip_fragment_t *> &fragments) const
+    {
+        aabb3d result;
+        for (const auto *fragment : fragments) {
+            result += BrushFootprint(fragment->volume.bounds, hulls[fragment->hull]);
+        }
+        return result.intersectWith(bounds).bbox;
+    }
+
+    struct obstacle_t
+    {
+        clip_volume_t volume;
+        std::vector<qplane3d> path;
+    };
+
+    // Find an open leaf that a brush would block. Take the
+    // largest, as its planes are the most likely to be real sides.
+    std::optional<obstacle_t> findObstacle(const clip_volume_t &brush, size_t hull, bool &valid) const
+    {
+        std::optional<obstacle_t> result;
+        const auto expanded = ExpandVolume(brush, hulls[hull]);
+        if (!expanded) {
+            valid = false;
+            return result;
+        }
+        double largest = 0;
+        std::vector<qplane3d> path;
+        valid = VisitClipLeaves(
+            bsp, model.headnode[hull], *expanded, path, [&](int contents, const auto &volume, const auto &planes) {
+                const double size = contents == CONTENTS_SOLID ? 0 : volume.volume();
+                if (size > largest) {
+                    largest = size;
+                    result = obstacle_t{volume.clone(), planes};
+                }
+                return true;
+            });
+        return result;
+    }
+
+    // Start with everything in reach, and cut it back until it blocks nothing in any hull.
+    std::optional<clip_volume_t> carve(const std::vector<const clip_fragment_t *> &fragments) const
+    {
+        const auto start = reach(fragments);
+        if (!start.valid() || !UsableClipBox(start)) {
+            return {};
+        }
+        std::optional<clip_volume_t> brush = ClipVolumeFromBox(start);
+        size_t cuts = 0;
+        for (size_t checked = 0, hull = 1; checked + 1 < hulls.size();) {
+            bool valid = false;
+            const auto obstacle = findObstacle(*brush, hull, valid);
+            if (!valid) {
+                return {};
+            }
+            if (!obstacle) {
+                ++checked;
+                hull = hull + 1 < hulls.size() ? hull + 1 : 1;
+                continue;
+            }
+            checked = 0;
+            if (++cuts > maxCuts) {
+                return {};
+            }
+
+            // Any plane with the obstacle on one side and the fragments on the
+            // other could be a side of the brush. Keep as much as possible.
+            std::optional<clip_volume_t> best;
+            double largest = 0;
+            const auto consider = [&](const qplane3d &plane) {
+                const qplane3d side(plane.normal, plane.dist - HullExtent(hulls[hull], plane.normal));
+                double lost = 0;
+                for (const auto *fragment : fragments) {
+                    lost = std::max(lost, fragment->volume.extent(plane.normal) - side.dist -
+                                              HullExtent(hulls[fragment->hull], plane.normal));
+                }
+                if (lost > DEFAULT_ON_EPSILON) {
+                    return;
+                }
+                auto part = CutVolume(*brush, side);
+                if (const double size = part ? part->volume() : 0; size > largest) {
+                    best = std::move(part);
+                    largest = size;
+                }
+            };
+            for (const auto &plane : obstacle->path) {
+                consider(-plane);
+            }
+            for (const auto *fragment : fragments) {
+                if (fragment->hull != hull) {
+                    continue;
+                }
+                for (const auto &plane : fragment->path) {
+                    if (-obstacle->volume.extent(-plane.normal) >= plane.dist - DEFAULT_ON_EPSILON) {
+                        consider(plane);
+                    }
+                }
+            }
+            if (!best) {
+                return {};
+            }
+            brush = std::move(best);
+        }
+        for (const auto *fragment : fragments) {
+            if (!covers(*brush, *fragment)) {
+                return {};
+            }
+        }
+        return brush;
+    }
+
+    // The search leaves sides that touch nothing as far out as they could be. Bring in the
+    // ones buried in other brushes, preferably to the surface where they became hidden.
+    void trim(clip_brush_t &brush, const std::vector<clip_volume_t> &solids) const
+    {
+        const auto loose = reach(brush.fragments);
+        for (const auto &plane : aabb_planes(loose)) {
+            const double current = brush.volume.extent(plane.normal);
+            if (current < plane.dist - DEFAULT_ON_EPSILON) {
+                continue; // found an actual side in this direction
+            }
+            double needed = -std::numeric_limits<double>::infinity();
+            for (const auto *fragment : brush.fragments) {
+                needed = std::max(needed,
+                    fragment->volume.extent(plane.normal) - HullExtent(hulls[fragment->hull], plane.normal));
+            }
+            // Prefer the nearest surface that hides this whole end of the
+            // brush. If there is only trim that hides part of it, look past that.
+            const auto &extents = brush.volume.bounds;
+            std::vector<double> covering, partial;
+            for (const auto &solid : solids) {
+                if (solid.bounds.disjoint(extents)) {
+                    continue;
+                }
+                for (const auto &side : solid.sides) {
+                    if (!qv::epsilonEqual(side.plane.normal, -plane.normal, NORMAL_EPSILON) ||
+                        -side.plane.dist < needed - CLIP_EPSILON) {
+                        continue;
+                    }
+                    const auto surface = side.winding.bounds();
+                    bool contains = true, overlaps = true;
+                    for (int i = 0; i < 3; ++i) {
+                        if (!plane.normal[i]) {
+                            contains &= surface.mins()[i] <= extents.mins()[i] + DEFAULT_ON_EPSILON &&
+                                        surface.maxs()[i] >= extents.maxs()[i] - DEFAULT_ON_EPSILON;
+                            overlaps &= surface.mins()[i] < extents.maxs()[i] - DEFAULT_ON_EPSILON &&
+                                        surface.maxs()[i] > extents.mins()[i] + DEFAULT_ON_EPSILON;
+                        }
+                    }
+                    if (overlaps) {
+                        (contains ? covering : partial).push_back(-side.plane.dist);
+                    }
+                }
+            }
+            std::ranges::sort(covering);
+            std::ranges::sort(partial, std::ranges::greater{});
+            auto choices = std::move(covering);
+            choices.insert(choices.end(), partial.begin(), partial.end());
+            choices.push_back(std::ceil(needed - CLIP_EPSILON));
+            for (double dist : choices) {
+                if (std::abs(dist - current) <= CLIP_EPSILON) {
+                    break; // already there
+                }
+                if (dist > current) {
+                    continue;
+                }
+                auto part = CutVolume(brush.volume, {plane.normal, dist});
+                if (part && part->volume(1) > 0 && std::ranges::all_of(brush.fragments, [&](const auto *fragment) {
+                        return covers(*part, *fragment);
+                    })) {
+                    brush.volume = std::move(*part);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Undo the rounding of the planes in the hulls if the corners were on the grid.
+    static void snap(clip_volume_t &brush)
+    {
+        const auto snapped = [](const qvec3d &point) {
+            return qvec3d(std::round(point[0]), std::round(point[1]), std::round(point[2]));
+        };
+        for (const auto &side : brush.sides) {
+            for (const auto &point : side.winding) {
+                if (!qv::epsilonEqual(point, snapped(point), 0.02)) {
+                    return;
+                }
+            }
+        }
+        for (auto &side : brush.sides) {
+            for (auto &point : side.winding) {
+                point = snapped(point);
+            }
+            const auto plane = WindingToThreePoints(side.winding, side.plane).plane();
+            if (std::isfinite(plane.dist) && qv::dot(plane.normal, side.plane.normal) > 0.9999) {
+                side.plane = plane;
+            }
+        }
+    }
+
+public:
+    clip_recovery_t(const mbsp_t *bsp, const dmodelh2_t &model, const aabb3d &bounds)
+        : bsp(bsp),
+          model(model),
+          bounds(bounds),
+          hulls(bsp->loadversion->game->get_hull_sizes())
+    {
+    }
+
+    // Returns nothing if the hulls are malformed or too complex to explain.
+    std::vector<clip_volume_t> recover(const std::vector<compiled_brush_t> &brushes) const
+    {
+        std::vector<clip_volume_t> solids;
+        for (const auto &brush : brushes) {
+            const int contents = bsp->loadversion->game->contents_to_native(brush.contents);
+            if (contents != CONTENTS_SOLID && contents != CONTENTS_SKY) {
+                continue;
+            }
+            auto &solid = solids.emplace_back();
+            for (const auto &side : brush.sides) {
+                solid.sides.push_back({side.plane, side.winding->clone()});
+                solid.bounds += side.winding->bounds();
+            }
+        }
+
+        std::vector<clip_fragment_t> fragments;
+        for (size_t hull = 1; hull < hulls.size(); ++hull) {
+            std::vector<std::optional<clip_volume_t>> expanded(solids.size());
+            tbb::parallel_for(static_cast<size_t>(0), solids.size(),
+                [&](size_t i) { expanded[i] = ExpandVolume(solids[i], hulls[hull]); });
+
+            std::vector<clip_fragment_t> leaves;
+            std::vector<qplane3d> path;
+            const bool valid = VisitClipLeaves(bsp, model.headnode[hull],
+                ClipVolumeFromBox(ExpandForHull(bounds, hulls[hull])), path,
+                [&](int contents, const auto &volume, const auto &planes) {
+                    if (contents == CONTENTS_SOLID) {
+                        leaves.push_back({hull, volume.clone(), planes});
+                    }
+                    return true;
+                });
+            if (!valid) {
+                return {};
+            }
+
+            std::vector<std::vector<clip_volume_t>> remaining(leaves.size());
+            tbb::parallel_for(static_cast<size_t>(0), leaves.size(), [&](size_t i) {
+                auto &parts = remaining[i];
+                parts.push_back(leaves[i].volume.clone());
+                for (const auto &solid : expanded) {
+                    if (solid && !solid->bounds.disjoint_or_touching(leaves[i].volume.bounds)) {
+                        subtract(parts, *solid);
+                        if (parts.empty()) {
+                            break;
+                        }
+                        if (parts.size() > maxFragments) {
+                            parts.clear();
+                            break;
+                        }
+                    }
+                }
+            });
+            for (size_t i = 0; i < leaves.size(); ++i) {
+                for (auto &part : remaining[i]) {
+                    if (part.volume(minThickness) > 0) {
+                        fragments.push_back({hull, std::move(part), leaves[i].path});
+                    }
+                }
+            }
+        }
+
+        // Explain the largest fragments first, as they have the most useful planes.
+        std::vector<const clip_fragment_t *> pending;
+        for (const auto &fragment : fragments) {
+            pending.push_back(&fragment);
+        }
+        std::ranges::stable_sort(
+            pending, std::ranges::greater{}, [](const auto *fragment) { return fragment->volume.volume(); });
+
+        std::vector<clip_volume_t> result;
+        while (!pending.empty()) {
+            const auto *seed = pending.front();
+            pending.erase(pending.begin());
+            auto volume = carve({seed});
+            if (!volume) {
+                continue;
+            }
+            clip_brush_t brush{std::move(*volume), {seed}};
+            // Other brushes, and the BSP itself, divide a clip brush into many
+            // fragments. Add the neighbors which one brush can explain as well.
+            bool changed;
+            do {
+                changed = false;
+                std::erase_if(pending, [&](const auto *fragment) {
+                    if (covers(brush.volume, *fragment)) {
+                        brush.fragments.push_back(fragment);
+                        return changed = true;
+                    }
+                    const auto expanded = ExpandForHull(brush.volume.bounds, hulls[fragment->hull]);
+                    if (expanded.disjoint(fragment->volume.bounds, DEFAULT_ON_EPSILON)) {
+                        return false;
+                    }
+                    auto group = brush.fragments;
+                    group.push_back(fragment);
+                    auto joined = carve(group);
+                    if (!joined) {
+                        return false;
+                    }
+                    brush.volume = std::move(*joined);
+                    brush.fragments = std::move(group);
+                    return changed = true;
+                });
+            } while (changed);
+            trim(brush, solids);
+            snap(brush.volume);
+            result.push_back(std::move(brush.volume));
+        }
+        return result;
+    }
+};
 
 // A single clip brush surrounding a submodel can be recovered exactly,
 // even if a smaller visible solid obscures some of its collision.
@@ -1677,51 +2684,8 @@ static bool HasClipBox(const mbsp_t *bsp, const dmodelh2_t &model, const aabb3d 
     return true;
 }
 
-static void RecoverClipRegion(const mbsp_t *bsp, const dmodelh2_t &model, const aabb3d &bounds,
-    const aabb3d &region, const aabb3d &hull, std::vector<aabb3d> &clips)
-{
-    for (const auto &missing : UnexplainedCollision(bsp, model, region, hull, clips)) {
-        const auto seed = BrushFootprint(missing, hull).intersectWith(bounds);
-        if (!seed || !UsableClipBox(seed.bbox)) {
-            continue;
-        }
-        for (auto box : ClipToSolidHulls(bsp, model, seed.bbox)) {
-            const auto overlap = ExpandForHull(box, hull).intersectWith(missing);
-            if (!overlap || !UsableClipBox(overlap.bbox) ||
-                UnexplainedCollision(bsp, model, overlap.bbox, hull, clips).empty()) {
-                continue;
-            }
-            // Undo expansion on exposed sides. A narrow strip can be all
-            // that remains next to a solid wall, so keep the safe extent there.
-            for (int axis = 0; axis < 3; ++axis) {
-                const double lo = overlap.bbox.mins()[axis] - hull.mins()[axis];
-                const double hi = overlap.bbox.maxs()[axis] - hull.maxs()[axis];
-                if (hi - lo > DEFAULT_ON_EPSILON) {
-                    box[0][axis] = std::max(box.mins()[axis], lo);
-                    box[1][axis] = std::min(box.maxs()[axis], hi);
-                }
-            }
-            // BSP partitions can split a single barrier into several pieces.
-            // Only bridge those seams if the entire joined box is safe.
-            for (size_t i = clips.size(); i-- > 0;) {
-                if (box.disjoint(clips[i])) {
-                    continue;
-                }
-                const auto joined = box.unionWith(clips[i]);
-                const auto safe = ClipToSolidHulls(bsp, model, joined);
-                if (safe.size() == 1 && safe.front() == joined) {
-                    box = joined;
-                    clips.erase(clips.begin() + i);
-                    i = clips.size();
-                }
-            }
-            clips.push_back(box);
-        }
-    }
-}
-
-static std::vector<aabb3d> RecoverClipBoxes(
-    const mbsp_t *bsp, const dmodelh2_t &model, const aabb3d &bounds, const aabb3d &drawBounds)
+static std::vector<clip_volume_t> RecoverClipBrushes(const mbsp_t *bsp, const dmodelh2_t &model,
+    const aabb3d &bounds, const aabb3d &drawBounds, const std::vector<compiled_brush_t> &brushes)
 {
     const auto hulls = bsp->loadversion->game->get_hull_sizes();
     if (hulls.size() < 3 || !UsableClipBox(bounds) || model.headnode[1] == model.headnode[2]) {
@@ -1734,7 +2698,9 @@ static std::vector<aabb3d> RecoverClipBoxes(
     }
     const bool world = &model == &bsp->dmodels.front();
     if (!world && !drawBounds.grow(DEFAULT_ON_EPSILON).contains(bounds) && HasClipBox(bsp, model, bounds)) {
-        return {bounds};
+        std::vector<clip_volume_t> result;
+        result.push_back(ClipVolumeFromBox(bounds));
+        return result;
     }
 
     // When only the draw hull leaks, the compiler's outside fill looks
@@ -1754,24 +2720,19 @@ static std::vector<aabb3d> RecoverClipBoxes(
         }
     }
 
-    std::vector<aabb3d> clips;
-    for (size_t h = 1; h < hulls.size(); ++h) {
-        const auto &hull = hulls[h];
+    // Without any open space, there is nothing to tell a clip brush from a sealed void.
+    for (size_t h = 1; h < hulls.size() && world; ++h) {
         bool hasAir = false;
-        const bool valid = VisitHullRegions(bsp, bsp->dclipnodes, model.headnode[h], ExpandForHull(bounds, hull),
-            [&](int contents, const aabb3d &region) {
-                if (contents != CONTENTS_SOLID) {
-                    hasAir = true;
-                    return true;
-                }
-                RecoverClipRegion(bsp, model, bounds, region, hull, clips);
+        const bool valid = VisitHullRegions(bsp, bsp->dclipnodes, model.headnode[h], ExpandForHull(bounds, hulls[h]),
+            [&](int contents, const aabb3d &) {
+                hasAir |= contents != CONTENTS_SOLID;
                 return true;
             });
-        if (!valid || (!hasAir && world)) {
+        if (!valid || !hasAir) {
             return {};
         }
     }
-    return clips;
+    return clip_recovery_t(bsp, model, bounds).recover(brushes);
 }
 
 static std::vector<std::vector<compiled_brush_t>> DecompileModelLeaves(const mbsp_t *bsp,
@@ -1792,6 +2753,16 @@ static std::vector<std::vector<compiled_brush_t>> DecompileModelLeaves(const mbs
         AddMapBoundsToStack(stack, bsp,
             reconstruct && bounds.volume() > 0 && nodeBounds.contains(bounds) ? bounds : nodeBounds);
         DecompileNode(stack, bsp, root, tasks);
+        if (reconstruct) {
+            // Label solid leaves in place, then add the leaves which look empty.
+            auto detail = FindDetail(bsp, model);
+            for (auto &task : tasks) {
+                if (const auto it = detail.cells.find(CellNumber(bsp, task)); it != detail.cells.end()) {
+                    task.detail = it->second;
+                }
+            }
+            std::ranges::move(detail.illusionary, std::back_inserter(tasks));
+        }
 
         groups.resize(tasks.size());
         tbb::parallel_for(static_cast<size_t>(0), tasks.size(), [&](size_t i) {
@@ -1817,13 +2788,14 @@ static std::vector<std::vector<compiled_brush_t>> DecompileModelLeaves(const mbs
 
     // A clip-only brush entity may have no draw nodes at all.
     if (reconstruct) {
-        for (const auto &box : RecoverClipBoxes(bsp, model, bounds, drawBounds)) {
+        for (auto &volume : RecoverClipBrushes(bsp, model, bounds, drawBounds, leaves)) {
             auto &brush = leaves.emplace_back();
             brush.contents = contentflags_t::make(EWT_INVISCONTENTS_PLAYERCLIP);
             brush.brush_offset = brush_offset;
-            for (const auto &plane : aabb_planes(box)) {
+            for (auto &[plane, winding] : volume.sides) {
                 auto &side = brush.sides.emplace_back();
                 side.plane = plane;
+                side.winding = std::move(winding);
                 side.texture_name = "clip";
                 side.valve = plane.normal;
             }
@@ -1903,7 +2875,7 @@ static void DecompileEntity(const mbsp_t *bsp, const decomp_options &options, st
 
         for (const auto &entry : brushList.models) {
             if (entry.ver == 1 && entry.modelnum == modelNum) {
-                auto brushes = DecompileBrushList(bsp, entry, brush_offset);
+                auto brushes = DecompileBrushList(bsp, options, entry, brush_offset);
                 if (!brushes.empty()) {
                     compiledBrushes.push_back(std::move(brushes));
                 }
@@ -2001,6 +2973,11 @@ static void DecompileEntity(const mbsp_t *bsp, const decomp_options &options, st
     // skip surface or use a previous guess as evidence for the next one.
     for (auto &brushlist : compiledBrushes) {
         for (auto &brush : brushlist) {
+            if (brush.detail.classname == DETAIL_ILLUSIONARY || brush.detail.classname == ILLUSIONARY_VISBLOCKER) {
+                // Nothing hides these sides, except where they touch
+                // another brush. Guessing would draw faces that weren't there.
+                continue;
+            }
             for (auto &side : brush.sides) {
                 if (!side.missing_texture) {
                     continue;
@@ -2064,13 +3041,34 @@ static void DecompileEntity(const mbsp_t *bsp, const decomp_options &options, st
         }
     }
 
+    std::set<detail_t> details;
     for (auto &brushlist : compiledBrushes) {
         for (auto &brush : brushlist) {
-            brush.write(bsp, file);
+            if (brush.detail) {
+                details.insert(brush.detail);
+            } else {
+                brush.write(bsp, file);
+            }
         }
     }
 
     ewt::print(file, "}}\n");
+
+    // qbsp returns these brushes to the world, so they need entities of their own.
+    for (const auto &detail : details) {
+        ewt::print(file, "{{\n\"classname\" \"{}\"\n", detail.classname);
+        if (detail.mirrorinside) {
+            ewt::print(file, "\"_mirrorinside\" \"1\"\n");
+        }
+        for (auto &brushlist : compiledBrushes) {
+            for (auto &brush : brushlist) {
+                if (brush.detail == detail) {
+                    brush.write(bsp, file);
+                }
+            }
+        }
+        ewt::print(file, "}}\n");
+    }
 }
 
 void DecompileBSP(const mbsp_t *bsp, const decomp_options &options, std::ofstream &file,

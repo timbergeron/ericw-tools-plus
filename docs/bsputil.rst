@@ -121,11 +121,21 @@ Options
    padding and joins adjacent fragments if the result is convex and preserves
    contents and visible texture boundaries. It also checks for invisible
    barriers in the world and in brush entities by comparing the collision
-   hulls with the expanded visible geometry. It adds rectangular ``clip``
-   brushes only where their expanded volumes fit inside solid space in
-   every collision hull. Sloped barriers and hidden portions of brushes
-   may be lost. If the draw and collision hulls disagree about whether
+   hulls with the expanded visible geometry. It adds ``clip`` brushes,
+   including sloped ones, only where their expanded volumes fit inside
+   solid space in every collision hull. The parts of a clip brush buried in
+   other brushes leave no trace, so those sides are placed at a nearby
+   hidden surface. If the draw and collision hulls disagree about whether
    the outside of the world is sealed, bsputil skips world clip recovery.
+
+   Quake BSPs do not record which world brushes were detail, but some kinds
+   leave traces in the draw hull. bsputil restores :classname:`func_detail_wall`,
+   :classname:`func_detail_fence`, :classname:`func_detail_illusionary` and
+   :classname:`func_illusionary_visblocker` brushes, grouped into one entity
+   of each kind. A vis blocker with an ordinary texture can only be
+   identified if the map has vis data. A detail wall that never covered part of
+   another brush's face, and plain :classname:`func_detail`, look the same as
+   structural brushes and are written to the world.
 
    Compiling can discard hidden textures, brush grouping and editor data.
    The decompiler estimates hidden textures from other sides of the brush.
