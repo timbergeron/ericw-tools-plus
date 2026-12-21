@@ -123,13 +123,15 @@ Stage-by-stage Metal GPU speedup on `ad_sepulcher.bsp` (initial Metal `13deaa68`
 
 ### `bsputil`: more faithful `--decompile`
 
-For Quake maps, `bsputil --decompile mymap.bsp` writes `mymap.decompile.map` and now:
+For Quake, Half-Life, and Quake II maps, `bsputil --decompile mymap.bsp` writes `mymap.decompile.map` and now:
 
 - Restores texture names and alignment, using Valve 220 texture axes.
-- Uses the exact brushes, including `clip`, if the map was built with `qbsp -wrbrushes`.
+- Uses the exact brushes, including `clip`, if the map was built with `qbsp -wrbrushes`, and fills any gaps in that list from the BSP leaves.
 - Otherwise rebuilds brushes from the BSP leaves, joining the fragments that the compiler split apart.
 - Recovers invisible `clip` brushes from the collision hulls, including ramps, wedges, and other sloped shapes (`0.00%` collision mismatch on E1M1, sloped-clip test maps, and randomized odd-clip benchmarks; fuzz-tested across 60 corrupted BSPs).
 - Restores `func_detail_wall`, `func_detail_fence`, `func_detail_illusionary`, and `func_illusionary_visblocker` brushes where they left traces in the BSP.
+- Keeps Half-Life currents flowing in the right direction instead of turning them solid.
+- Keeps the shape of thin and many-sided Quake II brushes, along with their translucency, `_mirrorinside`, and `_noclipfaces` settings.
 
 Compiling discards some information for good, such as brush grouping, plain `func_detail`, and the parts of `clip` brushes buried in other brushes. See the [bsputil documentation](docs/bsputil.rst) for details and limitations.
 

@@ -114,8 +114,16 @@ Options
    For Quake maps built with ``qbsp -wrbrushes``, bsputil uses the BSPX
    ``BRUSHLIST`` lump to recover brush shapes and clip brushes. It matches
    rendered faces to brush sides to restore texture names and alignment.
-   If the list is missing or fails to account for visible geometry, bsputil
-   reconstructs that model from BSP leaves. Quake II uses its native brushes.
+   If a few faces don't belong to any brush in the list, bsputil keeps the list
+   and fills only those gaps from BSP leaves. If the list is missing, or fails
+   to account for much of the visible geometry, bsputil reconstructs the whole
+   model from leaves. Half-Life currents are stored as water in the list, so
+   their direction comes from the leaves.
+
+   Quake II uses its native brushes. The map format can't express all of their
+   contents, so bsputil adds translucent surface flags, or entities with
+   ``_mirrorinside`` and ``_noclipfaces`` keys, where a brush needs them to
+   compile to the same contents and faces.
 
    When reconstructing Quake models from leaves, bsputil trims compiler
    padding and joins adjacent fragments if the result is convex and preserves

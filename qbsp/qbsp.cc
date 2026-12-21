@@ -1423,7 +1423,12 @@ static bspxbrushes_permodel BSPX_Brushes_AddModel(int modelnum, const std::vecto
         } else {
             // world model case
 
-            const int native = qbsp_options.target_game->contents_to_native(contents);
+            int native = qbsp_options.target_game->contents_to_native(contents);
+
+            if (qbsp_options.target_game->allows_hl_contents && native <= HL_CONTENTS_CURRENT_0 &&
+                native >= HL_CONTENTS_CURRENT_DOWN) {
+                native = CONTENTS_WATER; // the format has no contents for currents
+            }
 
             switch (native) {
                 // contents should match the engine.

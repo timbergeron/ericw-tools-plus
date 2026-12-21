@@ -170,12 +170,13 @@ struct wal_metadata_t
 
 static std::unordered_map<std::string, wal_metadata_t> wals;
 
-// Quake has no detail contents. qbsp leaves traces of these entities in the draw
-// hull, and they must be written as separate entities to survive a recompile.
+// qbsp adds the brushes of these entities to the world. The BSP doesn't name them,
+// but some leave traces, and they need separate entities to survive a recompile.
 struct detail_t
 {
     std::string_view classname; // empty for ordinary brushes
-    bool mirrorinside = false;
+    std::optional<bool> mirrorinside;
+    bool noclipfaces = false;
 
     explicit operator bool() const { return !classname.empty(); }
     auto operator<=>(const detail_t &other) const = default;
@@ -185,6 +186,7 @@ static constexpr std::string_view DETAIL_WALL = "func_detail_wall";
 static constexpr std::string_view DETAIL_FENCE = "func_detail_fence";
 static constexpr std::string_view DETAIL_ILLUSIONARY = "func_detail_illusionary";
 static constexpr std::string_view ILLUSIONARY_VISBLOCKER = "func_illusionary_visblocker";
+static constexpr std::string_view GROUP = "func_group"; // for brushes that only need a key
 
 struct compiled_brush_t
 {
@@ -410,6 +412,90 @@ struct leaf_decompile_task
     }
 };
 
+// How far to look past a face to see which leaf is there.
+constexpr double leafOffset = 0.25;
+
+// The contents qbsp would give a brush with this texture.
+static int TextureContents(const mbsp_t *bsp, std::string_view name)
+{
+    const auto *game = bsp->loadversion->game;
+    return game->contents_to_native(game->face_get_contents(std::string(name), {}, {}, false));
+}
+
+static bool IsCurrent(const mbsp_t *bsp, int native)
+{
+    return bsp->loadversion->game->allows_hl_contents && native <= HL_CONTENTS_CURRENT_0 &&
+           native >= HL_CONTENTS_CURRENT_DOWN;
+}
+
+static bool IsLiquid(const mbsp_t *bsp, int native)
+{
+    return (native <= CONTENTS_WATER && native >= CONTENTS_LAVA) || IsCurrent(bsp, native);
+}
+
+// Whether a texture would turn a liquid into something else, or the other way around.
+static bool IsLiquidMismatch(const mbsp_t *bsp, int textureContents, int native)
+{
+    return textureContents != native && (IsLiquid(bsp, textureContents) || IsLiquid(bsp, native));
+}
+
+// Whether it is safe to look up leaves and faces. The brushes can be good even if these are damaged.
+static bool HasValidTree(const mbsp_t *bsp, const dmodelh2_t &model)
+{
+    const auto within = [](auto index, size_t count, const auto &container) {
+        return index >= 0 && static_cast<size_t>(index) <= container.size() &&
+               count <= container.size() - static_cast<size_t>(index);
+    };
+    if (!within(model.firstface, model.numfaces, bsp->dfaces) || !within(model.headnode[0], 1, bsp->dnodes)) {
+        return false;
+    }
+    std::vector<bool> visited(bsp->dnodes.size());
+    std::vector<int> pending{model.headnode[0]};
+    while (!pending.empty()) {
+        const int number = pending.back();
+        pending.pop_back();
+        if (number < 0) {
+            if (!within(-(number + 1), 1, bsp->dleafs)) {
+                return false;
+            }
+            const auto &leaf = bsp->dleafs[-(number + 1)];
+            if (!within(leaf.firstleafbrush, leaf.numleafbrushes, bsp->dleafbrushes)) {
+                return false;
+            }
+            continue;
+        }
+        if (!within(number, 1, bsp->dnodes) || visited[number] ||
+            !within(bsp->dnodes[number].planenum, 1, bsp->dplanes) ||
+            !within(bsp->dnodes[number].firstface, bsp->dnodes[number].numfaces, bsp->dfaces)) {
+            return false;
+        }
+        visited[number] = true;
+        pending.insert(pending.end(), bsp->dnodes[number].children.begin(), bsp->dnodes[number].children.end());
+    }
+    for (int i = 0; i < model.numfaces; ++i) {
+        const auto &face = bsp->dfaces[model.firstface + i];
+        if (!within(face.planenum, 1, bsp->dplanes) || !within(face.firstedge, face.numedges, bsp->dsurfedges)) {
+            return false;
+        }
+        for (int j = 0; j < face.numedges; ++j) {
+            const int64_t edge = bsp->dsurfedges[face.firstedge + j];
+            if (!within(std::abs(edge), 1, bsp->dedges) ||
+                !std::ranges::all_of(bsp->dedges[std::abs(edge)],
+                    [&](auto vertex) { return within(vertex, 1, bsp->dvertexes); })) {
+                return false;
+            }
+        }
+    }
+    return std::ranges::all_of(bsp->dleafbrushes,
+               [&](auto brush) { return within(brush, 1, bsp->dbrushes); }) &&
+           std::ranges::all_of(bsp->dbrushes,
+               [&](const auto &brush) {
+                   return brush.numsides >= 0 && within(brush.firstside, brush.numsides, bsp->dbrushsides);
+               }) &&
+           std::ranges::all_of(
+               bsp->dbrushsides, [&](const auto &side) { return within(side.planenum, 1, bsp->dplanes); });
+}
+
 /**
  * Builds the initial list of faces on the node
  */
@@ -429,16 +515,22 @@ static std::vector<decomp_brush_face_t> BuildDecompFacesOnPlane(
     for (int i = 0; i < node->numfaces; i++) {
         const mface_t *face = BSP_GetFace(bsp, static_cast<int>(node->firstface) + i);
 
-        // Mirrored liquid faces can lie on a solid leaf (and vice versa).
-        // A mismatched texture would change the brush's collision on recompile.
-        if (task.leaf && task.model == &bsp->dmodels.front() && bsp->loadversion->game->id == GAME_QUAKE &&
+        // Mirrored liquid faces can lie on a solid leaf (and vice versa). Their textures don't
+        // belong to this leaf, unless the space behind the face shows that the brush mixed both.
+        if (task.leaf && task.model == &bsp->dmodels.front() && bsp->loadversion->game->id != GAME_QUAKE_II &&
             !Face_TextureNameView(bsp, face).empty()) {
-            const int contents = Face_ContentsOrSurfaceFlags(bsp, face);
-            const bool liquid = ContentsOrSurfaceFlags_IsTranslucent(bsp, contents) ||
-                                ContentsOrSurfaceFlags_IsTranslucent(bsp, task.nativeContents());
+            const int contents = TextureContents(bsp, Face_TextureNameView(bsp, face));
             // Only a vis blocker keeps its own contents when it has a liquid texture.
-            if (liquid && contents != task.nativeContents() && task.detail.classname != ILLUSIONARY_VISBLOCKER) {
-                continue;
+            if (IsLiquidMismatch(bsp, contents, task.nativeContents()) &&
+                task.detail.classname != ILLUSIONARY_VISBLOCKER) {
+                const auto contentsAt = [&](double offset) {
+                    const auto point = Face_Centroid(bsp, face) + qvec3d(Face_Normal(bsp, face)) * offset;
+                    return BSP_FindLeafAtPoint(bsp, task.model, point)->contents;
+                };
+                if (task.detail || contentsAt(-leafOffset) != task.nativeContents() ||
+                    contentsAt(leafOffset) == task.nativeContents()) {
+                    continue;
+                }
             }
         }
         decomp_brush_face_t decompFace(bsp, face);
@@ -624,7 +716,20 @@ static const char *DefaultOriginTexture(const mbsp_t *bsp)
     }
 }
 
-static const char *DefaultTextureForContents(const mbsp_t *bsp, contentflags_t contents)
+// Half-Life only recognizes these by name.
+static const char *CurrentTexture(int native)
+{
+    switch (native) {
+        case HL_CONTENTS_CURRENT_0: return "!cur_0";
+        case HL_CONTENTS_CURRENT_90: return "!cur_90";
+        case HL_CONTENTS_CURRENT_180: return "!cur_180";
+        case HL_CONTENTS_CURRENT_270: return "!cur_270";
+        case HL_CONTENTS_CURRENT_UP: return "!cur_up";
+        default: return "!cur_dwn";
+    }
+}
+
+static std::string DefaultTextureForContents(const mbsp_t *bsp, contentflags_t contents)
 {
     int native = bsp->loadversion->game->contents_to_native(contents);
 
@@ -649,6 +754,15 @@ static const char *DefaultTextureForContents(const mbsp_t *bsp, contentflags_t c
 
         return "e1u1/skip";
     } else {
+        if (IsCurrent(bsp, native)) {
+            // There is no invisible texture for these, so prefer one that the map has.
+            for (const auto &texture : bsp->dtex.textures) {
+                if (!texture.name.empty() && TextureContents(bsp, texture.name) == native) {
+                    return texture.name;
+                }
+            }
+            return CurrentTexture(native);
+        }
         switch (native) {
             case CONTENTS_WATER: return "*waterskip";
             case CONTENTS_SLIME: return "*slimeskip";
@@ -720,8 +834,8 @@ static decomp_brush_t BuildInitialBrush(
     return decomp_brush_t(sides);
 }
 
-static decomp_brush_t BuildBrushFromPlanes(
-    const mbsp_t *bsp, const leaf_decompile_task &task, const std::vector<decomp_plane_t> &planes)
+static decomp_brush_t BuildBrushFromPlanes(const mbsp_t *bsp, const leaf_decompile_task &task,
+    const std::vector<decomp_plane_t> &planes, double epsilon = DEFAULT_ON_EPSILON)
 {
     std::vector<decomp_brush_side_t> sides;
 
@@ -752,7 +866,7 @@ static decomp_brush_t BuildBrushFromPlanes(
             if (!winding)
                 break;
 
-            winding = winding->clip_front(-plane2);
+            winding = winding->clip_front(-plane2, epsilon);
         }
 
         if (!winding) {
@@ -990,7 +1104,9 @@ static std::vector<compiled_brush_t> DecompileLeafTask(const mbsp_t *bsp, const 
     if (bsp->loadversion->game->id == GAME_QUAKE_II && !options.ignoreBrushes) {
         // Q2 doesn't need this - we assume each brush in the brush lump corresponds to exactly one .map file brush
         // and so each side of the brush can only have 1 texture at this point.
-        finalBrushes = {BuildBrushFromPlanes(bsp, task, task.allPlanes)};
+        // The planes are exact, so only drop the bevels, which touch the brush at an edge or corner.
+        constexpr double bevelEpsilon = 0.001;
+        finalBrushes = {BuildBrushFromPlanes(bsp, task, task.allPlanes, bevelEpsilon)};
     } else {
         // Q1 (or Q2, with options.ignoreBrushes)
         if (options.ignoreBrushes) {
@@ -1082,6 +1198,9 @@ static std::vector<compiled_brush_t> DecompileLeafTask(const mbsp_t *bsp, const 
                     // Missing WAD data can leave a valid rendered surface with no
                     // texture name. Keep its projection and miptex grouping visible.
                     const char *prefix = "missing";
+                    if (IsCurrent(bsp, task.nativeContents())) {
+                        prefix = CurrentTexture(task.nativeContents());
+                    }
                     switch (task.nativeContents()) {
                         case CONTENTS_SKY: prefix = "skymiss"; break;
                         case CONTENTS_WATER: prefix = "*water"; break;
@@ -1330,11 +1449,21 @@ static bool LeafSees(const mbsp_t *bsp, const mleaf_t *from, const mleaf_t *to)
     return Pvs_LeafVisible(bsp, pvs, to);
 }
 
+constexpr double coveredOffset = 0.125;
+
+struct detail_solid_t
+{
+    detail_t detail;
+    qvec3d center;
+    double volume;
+    std::vector<polylib::winding_t> covered; // the space right in front of each covered face
+};
+
 struct detail_info_t
 {
-    // Solid leaves, by cell number, and a point inside each one.
+    // Solid leaves, by cell number.
     std::map<int, detail_t> cells;
-    std::vector<std::pair<qvec3d, detail_t>> solids;
+    std::vector<detail_solid_t> solids; // to recognize whole brushes
     // Leaves that look empty (or like liquid) but were inside an illusionary brush.
     std::vector<leaf_decompile_task> illusionary;
     std::set<const mface_t *> illusionaryFaces;
@@ -1378,6 +1507,7 @@ static detail_info_t FindDetail(const mbsp_t *bsp, const dmodelh2_t &model)
     };
     std::map<std::pair<int, int>, boundary_t> boundaries; // {back, front}
     std::map<int, double> wallArea;
+    std::map<int, std::vector<polylib::winding_t>> wallPieces;
     std::map<int, std::vector<std::pair<int, const mface_t *>>> insideSolid; // {back, face}
 
     std::vector<leaf_decompile_task> tasks;
@@ -1423,6 +1553,7 @@ static detail_info_t FindDetail(const mbsp_t *bsp, const dmodelh2_t &model)
                         // and numerical slivers, but not a solid texture.
                         if (!liquid) {
                             wallArea[front] += area;
+                            wallPieces[front].push_back(piece.translate(Face_Normal(bsp, face) * coveredOffset));
                             if (open(backLeaf)) {
                                 insideSolid[front].emplace_back(back, face);
                             }
@@ -1472,7 +1603,7 @@ static detail_info_t FindDetail(const mbsp_t *bsp, const dmodelh2_t &model)
         return sum / static_cast<double>(brush.sides.size());
     };
 
-    std::map<int, qvec3d> centers;
+    std::map<int, std::pair<qvec3d, double>> centers; // and volumes
     for (const auto &task : tasks) {
         if (task.leaf->contents != CONTENTS_SOLID) {
             continue;
@@ -1488,9 +1619,13 @@ static detail_info_t FindDetail(const mbsp_t *bsp, const dmodelh2_t &model)
             continue;
         }
         const auto brush = buildCell(task);
-        if (!brush.sides.empty() && volume(brush, center(brush)) > 0) {
+        if (brush.sides.empty()) {
+            continue;
+        }
+        const auto middle = center(brush);
+        if (const double size = volume(brush, middle); size > 0) {
             result.cells.emplace(cell, detail_t{classname});
-            centers.emplace(cell, center(brush));
+            centers.emplace(cell, std::pair{middle, size});
         }
     }
     // A face that looks into solid from the open is on the inside of that
@@ -1504,7 +1639,8 @@ static detail_info_t FindDetail(const mbsp_t *bsp, const dmodelh2_t &model)
                     detail.mirrorinside = true;
                 }
             }
-            result.solids.emplace_back(centers.at(cell), detail);
+            const auto &[middle, size] = centers.at(cell);
+            result.solids.push_back({detail, middle, size, std::move(wallPieces[cell])});
         }
     };
     if (boundaries.empty()) {
@@ -1631,7 +1767,9 @@ static detail_info_t FindDetail(const mbsp_t *bsp, const dmodelh2_t &model)
         if (detail.classname.empty()) {
             detail.classname = DETAIL_ILLUSIONARY;
         }
-        detail.mirrorinside |= mirrored;
+        if (mirrored) {
+            detail.mirrorinside = true;
+        }
         // A liquid texture would have changed the contents of any other brush. Detail
         // never blocks vis, so adjacent leaves would see each other.
         if (boundary.liquid || (mirrored && !LeafSees(bsp, boundary.back, boundary.front))) {
@@ -1655,7 +1793,7 @@ static detail_info_t FindDetail(const mbsp_t *bsp, const dmodelh2_t &model)
     for (auto &task : tasks) {
         if (auto detail = detailOf(CellNumber(bsp, task))) {
             if (detail.classname == ILLUSIONARY_VISBLOCKER) {
-                detail.mirrorinside = false; // always two-sided
+                detail.mirrorinside.reset(); // always two-sided
             }
             task.detail = detail;
             task.model = &model;
@@ -1689,7 +1827,7 @@ static decomp_brush_t BuildBrushListGeometry(const mbsp_t *bsp, const bspxbrushe
         RemoveRedundantPlanes(planes, std::identity{}, DIST_EPSILON, 0.01);
     }
 
-    return BuildBrushFromPlanes(bsp, {}, planes);
+    return BuildBrushFromPlanes(bsp, {}, planes, DIST_EPSILON);
 }
 
 // Remove a partition only if every other half-space of each brush contains
@@ -1799,10 +1937,155 @@ static void MergeLeafBrushes(std::vector<compiled_brush_t> &brushes, const aabb3
 
 // BRUSHLIST stores collision geometry but no texture references. Index the model's rendered
 // faces by signed plane distance, then measure actual overlap to distinguish coplanar brushes.
+/**
+ * Structural solid replaces any detail it overlaps, so a trace of detail inside
+ * a brush identifies the whole brush.
+ */
+static detail_t FindBrushListDetail(
+    const decomp_brush_t &geometry, const aabb3d &bounds, const detail_info_t &detail)
+{
+    // A leaf can extend from a detail wall into structural brushes. Only
+    // the brush right in front of a covered face must be the wall.
+    constexpr double minArea = 1.0;
+    for (const auto &solid : detail.solids) {
+        for (const auto &face : solid.covered) {
+            if (bounds.disjoint(face.bounds())) {
+                continue;
+            }
+            auto overlap = std::make_optional(face.clone());
+            for (const auto &side : geometry.sides) {
+                overlap = overlap->clip_back(side.plane, DIST_EPSILON);
+                if (!overlap) {
+                    break;
+                }
+            }
+            if (overlap && overlap->area() >= minArea && !IsSliver(*overlap, coveredOffset * 2)) {
+                return solid.detail;
+            }
+        }
+    }
+
+    // The other kinds have their own leaves. Ignore slivers from rounding.
+    constexpr double minVolumeFraction = 0.01;
+    double volume = 0;
+    const auto middle = bounds.centroid();
+    for (const auto &side : geometry.sides) {
+        volume -= side.winding.area() * side.plane.distance_to(middle) / 3;
+    }
+    for (const auto &solid : detail.solids) {
+        if (solid.detail.classname != DETAIL_WALL && solid.volume >= volume * minVolumeFraction &&
+            std::ranges::all_of(
+                geometry.sides, [&](const auto &side) { return side.plane.distance_to(solid.center) < 0; })) {
+            return solid.detail;
+        }
+    }
+    return {};
+}
+
+
+/**
+ * Finds the leaves that must hold a brush which isn't in the list, because
+ * a face was drawn on their boundary. Returns nothing if too much is missing.
+ */
+static std::optional<std::vector<leaf_decompile_task>> FindBrushListGaps(const mbsp_t *bsp, const dmodelh2_t &model,
+    const std::vector<compiled_brush_t> &brushes, const detail_info_t &detail)
+{
+    if (model.headnode[0] < 0) {
+        return std::vector<leaf_decompile_task>{};
+    }
+    const bool world = &model == &bsp->dmodels.front();
+    std::vector<aabb3d> brushBounds;
+    for (const auto &brush : brushes) {
+        auto &bounds = brushBounds.emplace_back();
+        for (const auto &side : brush.sides) {
+            bounds += side.winding->bounds();
+        }
+    }
+    const auto covered = [&](const qvec3d &point, int contents) {
+        for (size_t i = 0; i < brushes.size(); ++i) {
+            const auto &brush = brushes[i];
+            if (!brushBounds[i].containsPoint(point) || brush.contents.is_clip()) {
+                continue;
+            }
+            // The contents of brush entities are always stored as solid.
+            if (world && bsp->loadversion->game->contents_to_native(brush.contents) != contents) {
+                continue;
+            }
+            if (std::ranges::all_of(brush.sides,
+                    [&](const auto &side) { return side.plane.distance_to(point) <= DEFAULT_ON_EPSILON; })) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::vector<leaf_decompile_task> tasks;
+    std::vector<decomp_plane_t> stack;
+    const auto &root = bsp->dnodes.at(model.headnode[0]);
+    AddMapBoundsToStack(stack, bsp, aabb3d(root.mins, root.maxs));
+    DecompileNode(stack, bsp, &root, tasks);
+    std::map<int, const leaf_decompile_task *> cells;
+    std::set<const bsp2_dnode_t *> nodes;
+    for (const auto &task : tasks) {
+        cells.emplace(CellNumber(bsp, task), &task);
+        for (const auto &plane : task.allPlanes) {
+            if (plane.node) {
+                nodes.insert(plane.node);
+            }
+        }
+    }
+
+    // Stay close to the face, as sharp wedges are thin. No brush with
+    // the same contents can touch the front, or there would be no face.
+    constexpr double offset = 0.05;
+    std::map<int, const leaf_decompile_task *> missing;
+    double totalArea = 0, missingArea = 0;
+    for (const auto *node : nodes) {
+        const auto &nodeNormal = bsp->dplanes.at(node->planenum).normal;
+        for (int i = 0; i < node->numfaces; ++i) {
+            const auto *face = BSP_GetFace(bsp, static_cast<int>(node->firstface) + i);
+            const auto winding = polylib::winding_t::from_face(bsp, face);
+            if (detail.illusionaryFaces.contains(face) || winding.size() < 3 || IsSliver(winding, DEFAULT_ON_EPSILON)) {
+                continue;
+            }
+            const auto normal = Face_Normal(bsp, face);
+            const bool front = qv::dot(normal, qvec3d(nodeNormal)) < 0; // the side behind the face
+            VisitCells(bsp, node, front, winding, [&](int cell, const mleaf_t *leaf, const polylib::winding_t &part) {
+                const double area = part.area();
+                const auto it = cells.find(cell);
+                if (it == cells.end() || IsSliver(part, 1)) {
+                    return; // open space, as behind the inside faces of liquids
+                }
+                totalArea += area;
+                if (!covered(part.center() - normal * offset, leaf->contents)) {
+                    missingArea += area;
+                    missing.emplace(cell, it->second);
+                }
+            });
+        }
+    }
+    // The list doesn't belong to this map if most of it needs patching.
+    constexpr double maxMissingFraction = 0.25;
+    if (missingArea > totalArea * maxMissingFraction) {
+        return {};
+    }
+    std::vector<leaf_decompile_task> result;
+    for (const auto &[cell, task] : missing) {
+        result.push_back(*task);
+        result.back().model = &model;
+        if (const auto it = detail.cells.find(cell); it != detail.cells.end()) {
+            result.back().detail = it->second;
+        }
+    }
+    return result;
+}
+
 static std::vector<compiled_brush_t> DecompileBrushList(const mbsp_t *bsp, const decomp_options &options,
     const bspxbrushes_permodel &source, const std::optional<qvec3d> &brush_offset)
 {
     const auto &model = bsp->dmodels.at(source.modelnum);
+    const bool world = &model == &bsp->dmodels.front();
+    const bool validTree = HasValidTree(bsp, model);
     struct candidate_t
     {
         const mface_t *face;
@@ -1823,10 +2106,18 @@ static std::vector<compiled_brush_t> DecompileBrushList(const mbsp_t *bsp, const
     auto detail = FindDetail(bsp, model);
     std::vector<compiled_brush_t> result;
     result.reserve(source.brushes.size());
-    std::set<int64_t> matchedPlanes;
+    // Faces with a texture that doesn't suit the contents of the brush.
+    struct mismatch_t
+    {
+        size_t brush, side;
+        candidate_t *candidate;
+        double area;
+    };
+    std::vector<mismatch_t> mismatches;
     for (const auto &src : source.brushes) {
         const bool clip = src.contents == BSPXBRUSHES_CONTENTS_CLIP;
-        if (!clip && (src.contents < CONTENTS_SKY || src.contents > CONTENTS_SOLID)) {
+        int contents = src.contents;
+        if (!clip && (contents < CONTENTS_SKY || contents > CONTENTS_SOLID)) {
             return {};
         }
 
@@ -1834,20 +2125,23 @@ static std::vector<compiled_brush_t> DecompileBrushList(const mbsp_t *bsp, const
         if (geometry.sides.size() < 4) {
             return {};
         }
+        if (world && validTree && !clip && bsp->loadversion->game->allows_hl_contents) {
+            // The list has no contents for currents. Older versions of qbsp made them solid.
+            qvec3d center{};
+            for (const auto &side : geometry.sides) {
+                center += side.winding.center() / static_cast<double>(geometry.sides.size());
+            }
+            const int actual = BSP_FindLeafAtPoint(bsp, &model, center)->contents;
+            if (IsCurrent(bsp, actual)) {
+                contents = actual;
+            }
+        }
         auto &brush = result.emplace_back();
         brush.brush_offset = brush_offset;
         brush.contents = clip ? contentflags_t::make(EWT_INVISCONTENTS_PLAYERCLIP)
-                              : bsp->loadversion->game->create_contents_from_native(src.contents);
-        if (src.contents == CONTENTS_SOLID) {
-            // Structural solid replaces any detail it overlaps, so a single
-            // detail leaf identifies the whole brush.
-            const auto match = std::ranges::find_if(detail.solids, [&](const auto &solid) {
-                return std::ranges::all_of(
-                    geometry.sides, [&](const auto &side) { return side.plane.distance_to(solid.first) < 0; });
-            });
-            if (match != detail.solids.end()) {
-                brush.detail = match->second;
-            }
+                              : bsp->loadversion->game->create_contents_from_native(contents);
+        if (contents == CONTENTS_SOLID) {
+            brush.detail = FindBrushListDetail(geometry, src.bounds, detail);
         }
         for (auto &side : geometry.sides) {
             auto &out = brush.sides.emplace_back();
@@ -1880,17 +2174,13 @@ static std::vector<compiled_brush_t> DecompileBrushList(const mbsp_t *bsp, const
                 }
                 return overlap->area();
             };
-            if (&model != &bsp->dmodels.front() || brush.detail.mirrorinside) {
+            if (!world || brush.detail.mirrorinside.value_or(false)) {
                 // The inside faces only repeat what is on the outside.
                 const auto end = faces.upper_bound(1 - out.plane.dist);
                 for (auto it = faces.lower_bound(-1 - out.plane.dist); it != end; ++it) {
                     auto &candidate = it->second;
                     if (qv::dot(candidate.plane.normal, out.plane.normal) < 0 && onSide(candidate)) {
-                        const double area = overlapArea(candidate);
-                        candidate.covered += area;
-                        if (area > 0) {
-                            matchedPlanes.insert(candidate.face->planenum);
-                        }
+                        candidate.covered += overlapArea(candidate);
                     }
                 }
             }
@@ -1903,26 +2193,21 @@ static std::vector<compiled_brush_t> DecompileBrushList(const mbsp_t *bsp, const
                 if (qv::dot(candidate.plane.normal, out.plane.normal) < 0 || !onSide(candidate)) {
                     continue;
                 }
-                // Overlapping brushes can share a plane. The wrong
-                // kind of texture would change this brush's contents.
-                const int contents = Face_ContentsOrSurfaceFlags(bsp, candidate.face);
-                if (&model == &bsp->dmodels.front() && contents != src.contents &&
-                    !Face_TextureNameView(bsp, candidate.face).empty() &&
-                    (ContentsOrSurfaceFlags_IsTranslucent(bsp, contents) ||
-                        ContentsOrSurfaceFlags_IsTranslucent(bsp, src.contents))) {
-                    continue;
-                }
-
                 // A single surface can be subdivided into many BSP faces.
                 const double area = overlapArea(candidate);
                 if (!area) {
                     continue;
                 }
+                // Overlapping brushes can share a plane. The wrong kind of texture
+                // probably belongs to the other one, so come back to it later.
+                const auto name = Face_TextureNameView(bsp, candidate.face);
+                const int textureContents = TextureContents(bsp, name);
+                if (world && !name.empty() && IsLiquidMismatch(bsp, textureContents, contents)) {
+                    mismatches.push_back({result.size() - 1, brush.sides.size() - 1, &candidate, area});
+                    continue;
+                }
                 candidate.covered += area;
                 const auto *face = candidate.face;
-                if (area > 0) {
-                    matchedPlanes.insert(face->planenum);
-                }
                 const double total = areas[face->texinfo] += area;
                 if (total > bestArea && !Face_TextureNameView(bsp, face).empty()) {
                     bestArea = total;
@@ -1936,35 +2221,42 @@ static std::vector<compiled_brush_t> DecompileBrushList(const mbsp_t *bsp, const
         }
     }
 
-    // Illusionary detail is absent from BRUSHLIST and comes from the leaves below.
-    // Require every other render plane to be represented, allowing small clipping errors across subdivisions
-    // and the duplicate inward faces that qbsp emits on liquids.
-    double totalArea = 0;
-    double missingArea = 0;
-    for (const auto &[dist, candidate] : faces) {
-        if (detail.illusionaryFaces.contains(candidate.face)) {
+    // Some brushes really do mix solid and liquid textures. If no other brush
+    // accounts for a face, then it can only come from one of these.
+    std::ranges::stable_sort(mismatches, std::ranges::greater{}, &mismatch_t::area);
+    for (const auto &[brush, side, candidate, area] : mismatches) {
+        auto &out = result[brush].sides[side];
+        const double missing = candidate->winding.area() - candidate->covered;
+        if (!validTree || missing < 1 || missing < area * 0.5 || !out.missing_texture) {
             continue;
         }
-        const double area = candidate.winding.area();
-        if (IsSliver(candidate.winding, DEFAULT_ON_EPSILON)) {
-            continue; // a sliver between brushes that don't quite meet
+        // Ignore the inside face of a liquid that touches this brush.
+        const auto behind = candidate->winding.center() - candidate->plane.normal * leafOffset;
+        const int native = bsp->loadversion->game->contents_to_native(result[brush].contents);
+        if (BSP_FindLeafAtPoint(bsp, &model, behind)->contents != native) {
+            continue;
         }
-        if (!matchedPlanes.contains(candidate.face->planenum)) {
-            return {};
-        }
-        if (!Face_TextureNameView(bsp, candidate.face).starts_with('*')) {
-            totalArea += area;
-            missingArea += std::max(0.0, area - candidate.covered);
-        }
-    }
-    constexpr double maxMissingFraction = 0.0001;
-    if (missingArea > totalArea * maxMissingFraction) {
-        return {};
+        out.texture_name = Face_TextureName(bsp, candidate->face);
+        out.valve = Face_Texinfo(bsp, candidate->face)->vecs;
+        out.missing_texture = false;
+        candidate->covered += area;
     }
 
-    if (!detail.illusionary.empty()) {
+    // Fill holes in the list with leaves, so that one mistake doesn't cost us every exact brush.
+    std::vector<leaf_decompile_task> extra;
+    if (validTree) {
+        auto patches = FindBrushListGaps(bsp, model, result, detail);
+        if (!patches) {
+            return {};
+        }
+        extra = std::move(*patches);
+    }
+
+    // Illusionary detail is absent from BRUSHLIST as well.
+    std::ranges::copy(detail.illusionary, std::back_inserter(extra));
+    if (!extra.empty()) {
         std::vector<compiled_brush_t> leaves;
-        for (auto &task : detail.illusionary) {
+        for (auto &task : extra) {
             std::ranges::move(DecompileLeafTask(bsp, options, task, brush_offset), std::back_inserter(leaves));
         }
         const auto &root = bsp->dnodes.at(model.headnode[0]);
@@ -2805,6 +3097,178 @@ static std::vector<std::vector<compiled_brush_t>> DecompileModelLeaves(const mbs
     return groups;
 }
 
+// Quake II stores the final contents of each brush, but some of them can't be written
+// to the map file. Arrange the brushes so that qbsp comes to the same result.
+class q2_contents_recovery_t
+{
+    const mbsp_t *bsp;
+    std::map<const dbrush_t *, detail_t> details;
+
+    static constexpr int translucentSurface = Q2_SURF_TRANS33 | Q2_SURF_TRANS66 | Q2_SURF_ALPHATEST;
+
+    std::vector<const dbrush_t *> brushesAt(const mleaf_t *leaf, const qvec3d &point) const
+    {
+        std::vector<const dbrush_t *> result;
+        for (size_t i = 0; i < leaf->numleafbrushes; ++i) {
+            const auto &brush = bsp->dbrushes.at(bsp->dleafbrushes.at(leaf->firstleafbrush + i));
+            bool inside = true;
+            for (int j = 0; j < brush.numsides && inside; ++j) {
+                const auto &side = bsp->dbrushsides.at(brush.firstside + j);
+                inside = qplane3d(bsp->dplanes.at(side.planenum)).distance_to(point) < 0;
+            }
+            if (inside) {
+                result.push_back(&brush);
+            }
+        }
+        return result;
+    }
+
+    // Whether the side of the brush at this point is drawn with this texture.
+    bool ownsFace(const dbrush_t &brush, const qvec3d &normal, const qvec3d &point, const mtexinfo_t &texinfo) const
+    {
+        for (int i = 0; i < brush.numsides; ++i) {
+            const auto &side = bsp->dbrushsides.at(brush.firstside + i);
+            const qplane3d plane(bsp->dplanes.at(side.planenum));
+            const auto *other = BSP_GetTexinfo(bsp, side.texinfo);
+            if (other && other->texturename == texinfo.texturename && qv::dot(plane.normal, normal) > 0.999 &&
+                std::abs(plane.distance_to(point)) <= DEFAULT_ON_EPSILON) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Look at what is on each side of a face to see why it was drawn.
+    void inspectFace(const mface_t *face, std::map<const dbrush_t *, std::array<bool, 2>> &mirrors)
+    {
+        const auto *texinfo = Face_Texinfo(bsp, face);
+        const auto winding = polylib::winding_t::from_face(bsp, face);
+        if (!texinfo || winding.size() < 3 || winding.area() < 1) {
+            return;
+        }
+        const auto &model = bsp->dmodels.front();
+        const auto normal = Face_Normal(bsp, face);
+        const auto center = winding.center();
+        constexpr double offset = 0.25;
+        for (const auto &corner : winding) {
+            const auto point = center + (corner - center) * 0.5;
+            const auto front = point + normal * offset, back = point - normal * offset;
+            const auto *frontLeaf = BSP_FindLeafAtPoint(bsp, &model, front);
+            const auto *backLeaf = BSP_FindLeafAtPoint(bsp, &model, back);
+            const int frontContents = frontLeaf->contents & Q2_ALL_VISIBLE_CONTENTS;
+            const int backContents = backLeaf->contents & Q2_ALL_VISIBLE_CONTENTS;
+
+            if (frontContents & Q2_CONTENTS_SOLID) {
+                // Only func_detail_wall leaves the faces that it covers.
+                const auto brushes = brushesAt(frontLeaf, front);
+                if (std::ranges::all_of(brushes, [](const auto *brush) {
+                        return !(brush->contents & Q2_CONTENTS_SOLID) || (brush->contents & Q2_CONTENTS_DETAIL);
+                    })) {
+                    for (const auto *brush : brushes) {
+                        if (brush->contents & Q2_CONTENTS_SOLID) {
+                            details[brush].classname = DETAIL_WALL;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // The lowest bit that differs decides which brush the face belongs to.
+            const int change = frontContents ^ backContents;
+            const int strongest = change & -change;
+            if (!change) {
+                // qbsp would remove a face between equal contents.
+                for (const auto *brush : brushesAt(backLeaf, back)) {
+                    if (ownsFace(*brush, normal, point, *texinfo)) {
+                        details[brush].noclipfaces = true;
+                    }
+                }
+            } else if (strongest & frontContents) {
+                for (const auto *brush : brushesAt(frontLeaf, front)) {
+                    if ((brush->contents & strongest) && ownsFace(*brush, -normal, point, *texinfo)) {
+                        mirrors[brush][1] = true;
+                    }
+                }
+            } else if (!BSP_FindFaceAtPoint(bsp, &model, point, -normal)) {
+                for (const auto *brush : brushesAt(backLeaf, back)) {
+                    if ((brush->contents & strongest) && ownsFace(*brush, normal, point, *texinfo)) {
+                        mirrors[brush][0] = true;
+                    }
+                }
+            }
+        }
+    }
+
+public:
+    q2_contents_recovery_t(const mbsp_t *bsp, bool world)
+        : bsp(bsp)
+    {
+        if (!world || !HasValidTree(bsp, bsp->dmodels.front())) {
+            return; // a brush entity still has its keys
+        }
+        const auto &model = bsp->dmodels.front();
+        std::map<const dbrush_t *, std::array<bool, 2>> mirrors; // {only the outside was drawn, inside was drawn}
+        for (int i = 0; i < model.numfaces; ++i) {
+            inspectFace(BSP_GetFace(bsp, model.firstface + i), mirrors);
+        }
+        for (const auto &[brush, seen] : mirrors) {
+            const int visible = brush->contents & Q2_ALL_VISIBLE_CONTENTS;
+            const bool usual = !((visible & -visible) & (Q2_CONTENTS_SOLID | Q2_CONTENTS_WINDOW | Q2_CONTENTS_AUX));
+            if (seen[1] != usual && !(visible & Q2_CONTENTS_SOLID)) {
+                details[brush].mirrorinside = seen[1];
+            }
+        }
+    }
+
+    void apply(compiled_brush_t &brush, bool world) const
+    {
+        if (!brush.source || brush.sides.empty()) {
+            return;
+        }
+        const int contents = brush.source->contents;
+        if (const auto it = details.find(brush.source); it != details.end()) {
+            brush.detail = it->second;
+        }
+        if (world && (contents & Q2_CONTENTS_MIST) && !(contents & Q2_CONTENTS_DETAIL)) {
+            // Otherwise, mist is always detail.
+            brush.detail.classname = ILLUSIONARY_VISBLOCKER;
+            brush.detail.mirrorinside.reset();
+        }
+
+        // Only the compiler can set TRANSLUCENT. It looks at the first side that has contents.
+        const auto promote = [&](auto &&predicate) {
+            const auto it = std::ranges::find_if(brush.sides, [&](const auto &side) {
+                return !(side.flags.native_q2 & (Q2_SURF_HINT | Q2_SURF_SKIP)) && predicate(side.flags.native_q2);
+            });
+            if (it == brush.sides.end()) {
+                return false;
+            }
+            std::rotate(brush.sides.begin(), it, std::next(it));
+            return true;
+        };
+        if (!(contents & Q2_ALL_VISIBLE_CONTENTS)) {
+            // no faces to be translucent
+        } else if (!(contents & Q2_CONTENTS_TRANSLUCENT)) {
+            promote([](int flags) { return !(flags & translucentSurface); });
+        } else if (!promote([](int flags) { return (flags & translucentSurface) != 0; })) {
+            if (promote([](int flags) { return (flags & Q2_SURF_NODRAW) != 0; })) {
+                // The BSP doesn't keep the other flags of an invisible side.
+                auto &flags = brush.sides.front().flags.native_q2;
+                flags = static_cast<q2_surf_flags_t>(flags | Q2_SURF_TRANS33);
+            } else if (world && (contents & Q2_CONTENTS_WINDOW)) {
+                // qbsp only applies this to solid brushes.
+                brush.detail.classname = DETAIL_FENCE;
+                brush.contents = bsp->loadversion->game->create_contents_from_native(
+                    (contents & ~(Q2_CONTENTS_WINDOW | Q2_CONTENTS_DETAIL | Q2_CONTENTS_TRANSLUCENT)) |
+                    Q2_CONTENTS_SOLID);
+            }
+        }
+        if (brush.detail.classname.empty() && (brush.detail.mirrorinside || brush.detail.noclipfaces)) {
+            brush.detail.classname = GROUP;
+        }
+    }
+};
+
 static void DecompileEntity(const mbsp_t *bsp, const decomp_options &options, std::ofstream &file,
     const entdict_t &dict, bool isWorld, const bspxbrushes &brushList)
 {
@@ -2946,6 +3410,14 @@ static void DecompileEntity(const mbsp_t *bsp, const decomp_options &options, st
             tbb::parallel_for(static_cast<size_t>(0), brushes.size(), [&](size_t i) {
                 compiledBrushes[i] = DecompileBrushTask(bsp, options, brushesVector[i], brush_offset);
             });
+            if (!options.geometryOnly) {
+                const q2_contents_recovery_t recovery(bsp, modelNum == 0);
+                for (auto &brushes : compiledBrushes) {
+                    for (auto &brush : brushes) {
+                        recovery.apply(brush, modelNum == 0);
+                    }
+                }
+            }
         } else if (compiledBrushes.empty()) {
             compiledBrushes = DecompileModelLeaves(bsp, options, *model, brush_offset);
         }
@@ -2978,6 +3450,14 @@ static void DecompileEntity(const mbsp_t *bsp, const decomp_options &options, st
                 // another brush. Guessing would draw faces that weren't there.
                 continue;
             }
+            const int native = bsp->loadversion->game->contents_to_native(brush.contents);
+            // Illusionary brushes have solid textures, whatever the leaf contains.
+            const bool checkContents = modelNum == 0 && bsp->loadversion->game->id != GAME_QUAKE_II &&
+                                       !brush.contents.is_clip() && native != CONTENTS_EMPTY &&
+                                       (!brush.detail || native == CONTENTS_SOLID);
+            const auto suitsContents = [&](const compiled_brush_side_t &other) {
+                return !checkContents || !IsLiquidMismatch(bsp, TextureContents(bsp, other.texture_name), native);
+            };
             for (auto &side : brush.sides) {
                 if (!side.missing_texture) {
                     continue;
@@ -2996,6 +3476,9 @@ static void DecompileEntity(const mbsp_t *bsp, const decomp_options &options, st
                     if (side2.missing_texture || side2.texture_name == DefaultSkipTexture(bsp)) {
                         continue;
                     }
+                    if (!suitsContents(side2)) {
+                        continue; // would change the brush
+                    }
 
                     double d = qv::dot(normal_to_check, side2.plane.normal);
 
@@ -3012,6 +3495,16 @@ static void DecompileEntity(const mbsp_t *bsp, const decomp_options &options, st
                     }
                 } else {
                     side.texture_name = DefaultTextureForContents(bsp, brush.contents);
+                }
+            }
+            if (checkContents) {
+                // qbsp takes the contents of the first side, if a brush has several kinds of texture.
+                const auto first = std::ranges::find_if(brush.sides,
+                    [&](const auto &other) { return TextureContents(bsp, other.texture_name) == native; });
+                if (first != brush.sides.end()) {
+                    std::rotate(brush.sides.begin(), first, std::next(first));
+                } else if (!suitsContents(brush.sides.front())) {
+                    brush.sides.front().texture_name = DefaultTextureForContents(bsp, brush.contents);
                 }
             }
         }
@@ -3058,7 +3551,10 @@ static void DecompileEntity(const mbsp_t *bsp, const decomp_options &options, st
     for (const auto &detail : details) {
         ewt::print(file, "{{\n\"classname\" \"{}\"\n", detail.classname);
         if (detail.mirrorinside) {
-            ewt::print(file, "\"_mirrorinside\" \"1\"\n");
+            ewt::print(file, "\"_mirrorinside\" \"{}\"\n", *detail.mirrorinside ? 1 : 0);
+        }
+        if (detail.noclipfaces) {
+            ewt::print(file, "\"_noclipfaces\" \"1\"\n");
         }
         for (auto &brushlist : compiledBrushes) {
             for (auto &brush : brushlist) {
