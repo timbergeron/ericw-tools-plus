@@ -39,6 +39,44 @@ tools capabilities.  See changelog.md for a brief overview of recent
 changes or https://github.com/ericwa/ericw-tools for the full changelog and
 source code.
 
+## Changes in this fork
+
+[ericw-tools-plus](https://github.com/timbergeron/ericw-tools-plus) builds on
+[ericw-tools](https://github.com/ericwa/ericw-tools) with the changes below. To
+get them, clone this repository instead of the upstream one in the build
+instructions.
+
+### bsputil: more faithful `--decompile`
+
+For Quake maps, `bsputil --decompile mymap.bsp` writes `mymap.decompile.map` and now:
+
+- Restores texture names and alignment, using Valve 220 texture axes.
+- Uses the exact brushes, including `clip`, if the map was built with
+  `qbsp -wrbrushes`.
+- Otherwise rebuilds brushes from the BSP leaves, joining the fragments that
+  the compiler split apart.
+- Recovers invisible `clip` brushes from the collision hulls, including
+  ramps, wedges and other sloped shapes.
+- Restores `func_detail_wall`, `func_detail_fence`, `func_detail_illusionary`
+  and `func_illusionary_visblocker` brushes where they left traces in the BSP.
+
+Compiling discards some information for good, such as brush grouping, plain
+`func_detail`, and the parts of `clip` brushes buried in other brushes. See the
+[bsputil documentation](docs/bsputil.rst) for details and limitations.
+
+### light and vis: Metal GPU support on macOS
+
+- `light -gpu` traces rays on the GPU, for Macs with Metal raytracing support.
+- `vis -gpu` runs the early visibility passes on the GPU.
+
+Both are off by default and use the CPU if Metal isn't available. To build
+without them, pass `-DENABLE_METAL=OFF` to CMake.
+
+### Performance and fixes
+
+- `qbsp`, `vis` and `light` have been optimized on the CPU as well.
+- `qbsp` no longer hangs on degenerate brushes whose sides all lie on one plane.
+
 ## Compiling
 
 Required dependencies:
