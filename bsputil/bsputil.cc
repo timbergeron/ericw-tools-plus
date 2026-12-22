@@ -1014,7 +1014,8 @@ int bsputil_main(int _argc, const char **_argv)
                     nz = std::max(nz, pt[2] + faces[face_index.model].origin[2]);
                 }
 
-                float z_scale = (nz - low_z) / (high_z - low_z);
+                // if all faces are at the same height, avoid 0/0 and draw them at full brightness
+                float z_scale = (high_z > low_z) ? (nz - low_z) / (high_z - low_z) : 1.0f;
                 float d = (0.5 + (z_scale * 0.5));
                 qvec3b color{255, 255, 255};
 

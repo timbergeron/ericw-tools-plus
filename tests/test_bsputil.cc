@@ -683,12 +683,11 @@ TEST(bsputil, svg)
     std::stringstream svg_sstream;
     svg_sstream << svg_istream.rdbuf();
 
-    // TODO: the -nan
     EXPECT_EQ(svg_sstream.str(), R"-(<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="112" height="160">
 <defs><g id="bsp">
-<polygon points="32,128 32,32 80,32 80,128 " fill="rgb(-nan, -nan, -nan)" />
+<polygon points="32,128 32,32 80,32 80,128 " fill="rgb(68, 33, 16)" />
 </g></defs>
 <use href="#bsp" fill="none" stroke="black" stroke-width="15" stroke-miterlimit="0" />
 <use href="#bsp" fill="white" stroke="black" stroke-width="1" />
