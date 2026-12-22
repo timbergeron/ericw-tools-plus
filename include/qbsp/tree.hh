@@ -45,7 +45,12 @@ struct tree_t
 
     // here for ownership/memory management - not intended to be iterated directly
     std::deque<portal_t> portals;
-    std::vector<std::deque<portal_t>> portal_chunks;
+
+    // same as above; one chunk per thread that built portals.
+    //
+    // the outer container is a deque because growing a vector would require copying the (move-only)
+    // chunks on MSVC, where std::deque's move constructor isn't noexcept.
+    std::deque<std::deque<portal_t>> portal_chunks;
 
     size_t num_portals() const
     {

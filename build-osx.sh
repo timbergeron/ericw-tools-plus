@@ -1,15 +1,15 @@
 #!/bin/bash
 
-python3 -m pip install -r docs/requirements.txt --force-reinstall
+# architecture to build for: arm64 or x86_64 (defaults to the host's)
+ARCH="${ARCH:-$(uname -m)}"
 
 BUILD_DIR=build-osx
-EMBREE_ZIP="https://github.com/RenderKit/embree/releases/download/v4.4.0/embree-4.4.0.x86_64.macosx.zip"
+EMBREE_ZIP="https://github.com/RenderKit/embree/releases/download/v4.4.0/embree-4.4.0.${ARCH}.macosx.zip"
 EMBREE_ZIP_NAME=$(basename "$EMBREE_ZIP")
 EMBREE_DIR_NAME="embree4"
 
-TBB_TGZ="https://github.com/uxlfoundation/oneTBB/releases/download/v2021.11.0/oneapi-tbb-2021.11.0-mac.tgz"
-TBB_TGZ_NAME=$(basename "$TBB_TGZ")
-TBB_DIR_NAME="oneapi-tbb-2021.11.0"
+TBB_VERSION="2021.11.0"
+TBB_DIR_NAME="oneapi-tbb-${TBB_VERSION}"
 
 if [ -d "$BUILD_DIR" ]; then
   echo "$BUILD_DIR already exists, remove it first"
@@ -19,22 +19,43 @@ fi
 mkdir "$BUILD_DIR"
 cd "$BUILD_DIR"
 
-# extract embree into EMBREE_DIR_NAME
-wget -q "$EMBREE_ZIP"
-unzip -q "$EMBREE_ZIP_NAME" -d "$EMBREE_DIR_NAME"
+# install sphinx (for building our documentation) in a virtual environment,
+# because homebrew's python doesn't allow installing packages globally
+python3 -m venv ericwtools-env || exit 1
+source ericwtools-env/bin/activate
+python3 -m pip install -q -r ../docs/requirements.txt || exit 1
 
-# extract TBB into .
-wget -q "$TBB_TGZ"
-tar xf "$TBB_TGZ_NAME"
+# extract embree into EMBREE_DIR_NAME
+curl -fsSLO "$EMBREE_ZIP" || exit 1
+unzip -q "$EMBREE_ZIP_NAME" -d "$EMBREE_DIR_NAME" || exit 1
+
+if [ "$ARCH" == "x86_64" ]; then
+  # extract TBB into .
+  curl -fsSL "https://github.com/uxlfoundation/oneTBB/releases/download/v${TBB_VERSION}/oneapi-tbb-${TBB_VERSION}-mac.tgz" -o tbb.tgz || exit 1
+  tar xf tbb.tgz || exit 1
+else
+  # the official TBB macOS packages are x86_64 only, so build it from source
+  curl -fsSL "https://github.com/uxlfoundation/oneTBB/archive/refs/tags/v${TBB_VERSION}.tar.gz" -o tbb-src.tgz || exit 1
+  tar xf tbb-src.tgz || exit 1
+  # CMAKE_POLICY_VERSION_MINIMUM: this TBB version predates CMake 4
+  cmake -S "oneTBB-${TBB_VERSION}" -B tbb-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DCMAKE_INSTALL_PREFIX="$(pwd)/${TBB_DIR_NAME}" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DTBB_TEST=OFF -DTBB_STRICT=OFF || exit 1
+  cmake --build tbb-build -j8 --target install || exit 1
+fi
 
 EMBREE_CMAKE_DIR="$(pwd)/${EMBREE_DIR_NAME}/lib/cmake/embree-4.4.0"
 TBB_CMAKE_DIR="$(pwd)/${TBB_DIR_NAME}/lib/cmake/tbb"
+if [ ! -d "$TBB_CMAKE_DIR" ]; then
+  # location when installed from source
+  TBB_CMAKE_DIR="$(pwd)/${TBB_DIR_NAME}/lib/cmake/TBB"
+fi
 
 # check USE_ASAN environment variable (see cmake.yml)
 if [ "$USE_ASAN" == "YES" ]; then
-  cmake .. -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH="$EMBREE_CMAKE_DIR;$TBB_CMAKE_DIR" -DCMAKE_OSX_ARCHITECTURES=x86_64 -DENABLE_LIGHTPREVIEW=YES -DERICWTOOLS_ASAN=YES
+  cmake .. -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTBB_DIR="$TBB_CMAKE_DIR" -Dembree_DIR="$EMBREE_CMAKE_DIR" -DCMAKE_OSX_ARCHITECTURES="$ARCH" -DENABLE_LIGHTPREVIEW=YES -DERICWTOOLS_ASAN=YES || exit 1
 else
-  cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$EMBREE_CMAKE_DIR;$TBB_CMAKE_DIR" -DCMAKE_OSX_ARCHITECTURES=x86_64
+  cmake .. -DCMAKE_BUILD_TYPE=Release -DTBB_DIR="$TBB_CMAKE_DIR" -Dembree_DIR="$EMBREE_CMAKE_DIR" -DCMAKE_OSX_ARCHITECTURES="$ARCH" || exit 1
 fi
 make -j8 package || exit 1
 

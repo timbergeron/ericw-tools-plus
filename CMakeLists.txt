@@ -115,6 +115,9 @@ if (WIN32)
 	# TODO: remove these
 	add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 
+	# stop windows.h from defining min/max macros, which break std::min/std::max/numeric_limits
+	add_compile_definitions(NOMINMAX)
+
 	if (MSVC)
 		# request 8MB stack for all .exe's
 		set(STACKSIZE 16388608)
