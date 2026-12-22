@@ -300,6 +300,20 @@ Debug modes
 Experimental options
 --------------------
 
+.. option:: -gpu
+
+   Use the GPU for ray tracing, through Metal. This can be several times faster
+   than the CPU, especially on large maps or with :option:`-extra4` and bounce lighting.
+   Results are very close to the CPU's but not identical, and a small fraction of
+   lightmap pixels can differ noticeably.
+
+   Requires macOS on a Mac whose GPU supports Metal ray tracing, such as any Apple
+   Silicon Mac. If Metal ray tracing isn't available, light prints a message and
+   uses the CPU instead. On other platforms, and in builds without Metal support, the
+   option has no effect.
+
+   Setting the environment variable ``LIGHT_FORCE_GPU`` to any value also enables this option.
+
 .. option:: -addmin
 
    Changes the behaviour of *minlight*. Instead of increasing low light

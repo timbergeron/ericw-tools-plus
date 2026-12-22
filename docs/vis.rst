@@ -86,6 +86,18 @@ Performance
    Skip detailed calculations and calculate a very loose set of PVS
    data. Sometimes useful for a quick test while developing a map.
 
+.. option:: -gpu
+
+   Use the GPU, through Metal, to rule out portals that can't see each other before
+   the full vis calculation, which still runs on the CPU. This helps most on large
+   maps, and may make little difference on small ones. The resulting PVS is nearly the
+   same as without this option, but not always identical.
+
+   Requires macOS. If Metal can't be used, vis prints a message and uses the CPU instead.
+
+   This has no effect when resuming from a saved state file, as that part of the
+   calculation is already done.
+
 Game
 ----
 
