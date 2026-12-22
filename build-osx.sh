@@ -66,5 +66,18 @@ otool -L ./vis/vis
 otool -L ./bspinfo/bspinfo
 otool -L ./bsputil/bsputil
 
+# check that the packaged tools can find their shared libraries
+unzip -q ericw-tools-*-Darwin.zip -d package-test || exit 1
+for tool in bspinfo bsputil light maputil qbsp vis; do
+  otool -L "package-test/$tool" | awk '/@rpath/ {print $1}' | while read -r lib; do
+    if [ ! -e "package-test/$(basename "$lib")" ]; then
+      echo "$tool needs $lib, which is missing from the package"
+      exit 1
+    fi
+  done || exit 1
+done
+# (--help exits with a nonzero status, so check the output)
+./package-test/light --help | grep -q "usage: light" || exit 1
+
 # run tests
 ./tests/tests || exit 1

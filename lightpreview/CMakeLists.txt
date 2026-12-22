@@ -103,6 +103,15 @@ function(apple_install_lib SRC_TARGET_NAME DEST_PATH)
     message(STATUS "${SRC_TARGET_NAME} .so symlink: ${SO_FILE_SYMLINK}")
 
     get_filename_component(SO_FILE_SYMLINK_NAME "${SO_FILE_SYMLINK}" NAME)
+
+    # if TBB was built from source, the location is the fully versioned file rather than
+    # the symlink, so use the name that executables will look for
+    if (${SRC_TARGET_NAME} MATCHES "^TBB::")
+        get_target_property(SONAME ${SRC_TARGET_NAME} IMPORTED_SONAME_RELEASE)
+        if (SONAME)
+            get_filename_component(SO_FILE_SYMLINK_NAME "${SONAME}" NAME)
+        endif()
+    endif()
     message(STATUS "${SRC_TARGET_NAME} .so symlink name: ${SO_FILE_SYMLINK_NAME}")
 
     get_filename_component(SO_FILE "${SO_FILE_SYMLINK}" REALPATH)

@@ -128,6 +128,13 @@ if (embree_FOUND)
 
 		# just the name part of the symlink
 		get_filename_component(TBB_SO_FILE_SYMLINK_NAME "${TBB_SO_FILE_SYMLINK}" NAME)
+
+		# if TBB was built from source, the location is the fully versioned file rather than
+		# the symlink, so use the name that executables will look for
+		get_target_property(TBB_SONAME TBB::tbb IMPORTED_SONAME_RELEASE)
+		if (TBB_SONAME)
+			get_filename_component(TBB_SO_FILE_SYMLINK_NAME "${TBB_SONAME}" NAME)
+		endif()
 		message(STATUS "TBB .so symlink name: ${TBB_SO_FILE_SYMLINK_NAME}")
 
 		get_filename_component(TBB_SO_FILE "${TBB_SO_FILE_SYMLINK}" REALPATH)
@@ -140,6 +147,13 @@ if (embree_FOUND)
 		message(STATUS "TBBMALLOC .so symlink: ${TBBMALLOC_SO_FILE_SYMLINK}")
 
 		get_filename_component(TBBMALLOC_SO_FILE_SYMLINK_NAME "${TBBMALLOC_SO_FILE_SYMLINK}" NAME)
+
+		# if TBB was built from source, the location is the fully versioned file rather than
+		# the symlink, so use the name that executables will look for
+		get_target_property(TBBMALLOC_SONAME TBB::tbbmalloc IMPORTED_SONAME_RELEASE)
+		if (TBBMALLOC_SONAME)
+			get_filename_component(TBBMALLOC_SO_FILE_SYMLINK_NAME "${TBBMALLOC_SONAME}" NAME)
+		endif()
 		message(STATUS "TBBMALLOC .so symlink name: ${TBBMALLOC_SO_FILE_SYMLINK_NAME}")
 
 		get_filename_component(TBBMALLOC_SO_FILE "${TBBMALLOC_SO_FILE_SYMLINK}" REALPATH)
