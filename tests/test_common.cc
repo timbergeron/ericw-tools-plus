@@ -5,6 +5,7 @@
 #include "gmock/gmock-matchers.h"
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string_view>
@@ -829,4 +830,31 @@ TEST(entdict, getVec3f)
     EXPECT_EQ(qvec3f(0, 0, 0), test.get_vec3f("fail1"));
     EXPECT_EQ(qvec3f(0, 0, 0), test.get_vec3f("fail2"));
     EXPECT_EQ(qvec3f(0, 0, 0), test.get_vec3f("fail3"));
+}
+
+TEST(common, imemstreamTruncatedRead)
+{
+    const std::array<char, 6> src{1, 2, 3, 4, 5, 6};
+    // the stream only covers the first 3 bytes
+    imemstream stream(src.data(), 3);
+
+    std::array<char, 5> dest{};
+    stream.read(dest.data(), dest.size());
+
+    EXPECT_FALSE(stream.good());
+    EXPECT_EQ(3, stream.gcount());
+    EXPECT_EQ((std::array<char, 5>{1, 2, 3, 0, 0}), dest);
+}
+
+TEST(common, omemstreamTruncatedWrite)
+{
+    std::array<char, 6> dest{};
+    // the stream only covers the first 3 bytes
+    omemstream stream(dest.data(), 3);
+
+    const std::array<char, 5> src{1, 2, 3, 4, 5};
+    stream.write(src.data(), src.size());
+
+    EXPECT_FALSE(stream.good());
+    EXPECT_EQ((std::array<char, 6>{1, 2, 3, 0, 0, 0}), dest);
 }
